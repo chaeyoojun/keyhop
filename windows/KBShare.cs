@@ -39,7 +39,7 @@ namespace KBShare
 
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
-        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -1884,7 +1884,10 @@ namespace KBShare
             if (hotkeyRegistered) { Native.UnregisterHotKey(ui.Handle, 1); hotkeyRegistered = false; }
             if (Config.PmHotkeyVk == 0) return true;
             hotkeyRegistered = Native.RegisterHotKey(ui.Handle, 1, Config.PmHotkeyMods | 0x4000, Config.PmHotkeyVk);
-            if (!hotkeyRegistered) Log.Write("단축키 등록 실패: " + HotkeyText(Config.PmHotkeyMods, Config.PmHotkeyVk));
+            int err = Marshal.GetLastWin32Error();
+            string name = HotkeyText(Config.PmHotkeyMods, Config.PmHotkeyVk);
+            if (hotkeyRegistered) Log.Write("단축키 등록됨: " + name);
+            else Log.Write("단축키 등록 실패: " + name + (err == 1409 ? " (다른 프로그램이 이미 쓰고 있습니다)" : " (오류 " + err + ")"));
             return hotkeyRegistered;
         }
 
