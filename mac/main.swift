@@ -43,6 +43,9 @@ enum Msg {
     static let scroll: UInt8 = 7
     static let pcMouseRequest: UInt8 = 8
     static let pcMouseState: UInt8 = 9
+    static let rawKey: UInt8 = 10      // PC 키보드 -> 맥북 (Windows 스캔코드)
+    static let edgeEnter: UInt8 = 11   // PC 마우스가 화면 끝을 넘어 들어옴 [쪽, 위치(2)]
+    static let edgeLeave: UInt8 = 12   // 맥북 화면 끝을 넘어 PC 로 돌아감 [위치(2)]
 }
 
 let flagShift: UInt64 = 0x20000
@@ -471,6 +474,47 @@ final class PointerInjector {
         pos = CGEvent(source: nil)?.location ?? .zero
         scrollAccY = 0
         scrollAccX = 0
+        edgeSide = nil
+    }
+
+    // 화면 끝 넘기기: PC 에서 본 이 맥북의 위치 (0 왼쪽, 1 오른쪽, 2 위, 3 아래). nil 이면 단축키로 켠 것.
+    var edgeSide: Int? = nil
+    var onLeave: ((Int) -> Void)?
+    private var overshoot: CGFloat = 0
+
+    /// PC 마우스가 화면 끝을 넘어 들어왔다: 맞은편 끝에 포인터를 놓는다. frac 은 가장자리에서의 위치 (0~65535).
+    func enter(side: Int, frac: Int) {
+        let b = displayBounds()
+        let f = CGFloat(frac) / 65535
+        switch side {
+        case 0: pos = CGPoint(x: b.maxX - 3, y: b.minY + f * (b.height - 1))
+        case 1: pos = CGPoint(x: b.minX + 2, y: b.minY + f * (b.height - 1))
+        case 2: pos = CGPoint(x: b.minX + f * (b.width - 1), y: b.maxY - 3)
+        default: pos = CGPoint(x: b.minX + f * (b.width - 1), y: b.minY + 2)
+        }
+        overshoot = 0
+        edgeSide = side
+        CGWarpMouseCursorPosition(pos)
+        post(.mouseMoved, button: 0)
+    }
+
+    /// 들어온 쪽 끝에서 계속 바깥으로 밀면 PC 로 돌아간다. 돌아가면 true.
+    private func checkLeave(dx: Int, dy: Int, bounds b: CGRect) -> Bool {
+        guard let side = edgeSide else { return false }
+        let push: Int
+        let atEdge: Bool
+        switch side {
+        case 0: push = dx; atEdge = pos.x >= b.maxX - 2
+        case 1: push = -dx; atEdge = pos.x <= b.minX + 1
+        case 2: push = dy; atEdge = pos.y >= b.maxY - 2
+        default: push = -dy; atEdge = pos.y <= b.minY + 1
+        }
+        if atEdge && push > 0 { overshoot += CGFloat(push) } else if push < 0 || !atEdge { overshoot = 0 }
+        guard overshoot >= 24 else { return false }
+        edgeSide = nil
+        let f = side < 2 ? (pos.y - b.minY) / max(1, b.height - 1) : (pos.x - b.minX) / max(1, b.width - 1)
+        onLeave?(Int(min(max(f, 0), 1) * 65535))
+        return true
     }
 
     private func displayBounds() -> CGRect {
@@ -502,6 +546,7 @@ final class PointerInjector {
         let b = displayBounds()
         pos.x = min(max(pos.x + CGFloat(dx), b.minX), b.maxX - 1)
         pos.y = min(max(pos.y + CGFloat(dy), b.minY), b.maxY - 1)
+        if buttons.isEmpty && checkLeave(dx: dx, dy: dy, bounds: b) { return }
         if buttons.contains(0) {
             post(.leftMouseDragged, button: 0, dx: dx, dy: dy, click: true)
         } else if buttons.contains(1) {
@@ -556,6 +601,82 @@ final class PointerInjector {
 
     func releaseAll() {
         for b in Array(buttons) { button(b, down: false) }
+    }
+}
+
+// PC 키보드 입력(Windows 스캔코드)을 이 맥북에 넣는다.
+// 수정 키는 맥북 키보드를 PC 로 보낼 때의 반대로 바꾼다: Ctrl→⌘, Alt→⌥, Win→⌃. 한/영 키는 입력 소스 전환(⌃Space).
+final class KeyInjector {
+    private let source = CGEventSource(stateID: .hidSystemState)
+    private var down = Set<CGKeyCode>()
+    private var flags: UInt64 = 0
+
+    // Windows 스캔코드(확장 키는 +0x100) -> 맥 키코드
+    private let map: [Int: CGKeyCode] = [
+        0x1E: 0, 0x1F: 1, 0x20: 2, 0x21: 3, 0x23: 4, 0x22: 5, 0x2C: 6, 0x2D: 7, 0x2E: 8, 0x2F: 9, 0x30: 11,
+        0x10: 12, 0x11: 13, 0x12: 14, 0x13: 15, 0x15: 16, 0x14: 17,
+        0x02: 18, 0x03: 19, 0x04: 20, 0x05: 21, 0x07: 22, 0x06: 23, 0x0D: 24, 0x0A: 25, 0x08: 26, 0x0C: 27,
+        0x09: 28, 0x0B: 29, 0x1B: 30, 0x18: 31, 0x16: 32, 0x1A: 33, 0x17: 34, 0x19: 35, 0x1C: 36, 0x26: 37,
+        0x24: 38, 0x28: 39, 0x25: 40, 0x27: 41, 0x2B: 42, 0x33: 43, 0x35: 44, 0x31: 45, 0x32: 46, 0x34: 47,
+        0x0F: 48, 0x39: 49, 0x29: 50, 0x0E: 51, 0x01: 53,
+        // 수정 키
+        0x1D: 55, 0x11D: 54, 0x38: 58, 0x138: 61, 0x2A: 56, 0x36: 60, 0x15B: 59, 0x15C: 62, 0x3A: 57,
+        // 기능 키
+        0x3B: 122, 0x3C: 120, 0x3D: 99, 0x3E: 118, 0x3F: 96, 0x40: 97, 0x41: 98, 0x42: 100, 0x43: 101,
+        0x44: 109, 0x57: 103, 0x58: 111,
+        // 방향·편집 키
+        0x148: 126, 0x150: 125, 0x14B: 123, 0x14D: 124, 0x147: 115, 0x14F: 119, 0x149: 116, 0x151: 121,
+        0x153: 117, 0x152: 114,
+        // 숫자 키패드
+        0x11C: 76, 0x52: 82, 0x4F: 83, 0x50: 84, 0x51: 85, 0x4B: 86, 0x4C: 87, 0x4D: 88, 0x47: 89, 0x48: 91,
+        0x49: 92, 0x53: 65, 0x37: 67, 0x4E: 69, 0x4A: 78, 0x135: 75,
+    ]
+    private let modifierMask: [CGKeyCode: UInt64] = [
+        55: 0x100000, 54: 0x100000, 56: 0x20000, 60: 0x20000, 58: 0x80000, 61: 0x80000, 59: 0x40000, 62: 0x40000,
+    ]
+
+    private func post(_ key: CGKeyCode, _ isDown: Bool, flags f: UInt64, modifier: Bool = false) {
+        guard let e = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown) else { return }
+        if modifier { e.type = .flagsChanged }
+        e.flags = CGEventFlags(rawValue: f)
+        e.setIntegerValueField(.eventSourceUserData, value: injectedMark)
+        e.post(tap: .cghidEventTap)
+    }
+
+    /// code: 스캔코드 | 0x100(확장 키), 또는 0x1000 | Windows 가상키
+    func key(code: Int, down isDown: Bool) {
+        if code & 0x1000 != 0 {
+            // 한/영 키: 입력 소스 전환 (macOS 기본 단축키 ⌃Space)
+            if code & 0xFF == 0x15 && isDown {
+                post(49, true, flags: 0x40000)
+                post(49, false, flags: 0x40000)
+            }
+            return
+        }
+        guard let k = map[code & 0x1FF] else { return }
+        if isDown { down.insert(k) } else if down.remove(k) == nil { return }
+        if k == 57 {   // Caps Lock
+            post(k, isDown, flags: flags, modifier: true)
+        } else if let mask = modifierMask[k] {
+            if isDown {
+                flags |= mask
+            } else if !down.contains(where: { modifierMask[$0] == mask }) {
+                flags &= ~mask
+            }
+            post(k, isDown, flags: flags, modifier: true)
+        } else {
+            post(k, isDown, flags: flags)
+        }
+    }
+
+    func releaseAll() {
+        for k in Array(down) where modifierMask[k] == nil && k != 57 { down.remove(k); post(k, false, flags: flags) }
+        for k in Array(down) {
+            down.remove(k)
+            if let mask = modifierMask[k], !down.contains(where: { modifierMask[$0] == mask }) { flags &= ~mask }
+            post(k, false, flags: flags, modifier: true)
+        }
+        flags = 0
     }
 }
 
@@ -1007,6 +1128,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     let settings = Settings()
     let link = Link()
     let injector = PointerInjector()
+    let keyInjector = KeyInjector()
     var statusItem: NSStatusItem!
     var badgeItem: NSMenuItem!
     var updateItem: NSMenuItem!
@@ -1084,6 +1206,7 @@ final class Controller: NSObject, NSApplicationDelegate {
 
         link.onState = { [weak self] up in self?.connectionChanged(up) }
         link.onMessage = { [weak self] type, data in self?.received(type, data) }
+        injector.onLeave = { [weak self] frac in self?.link.send(Msg.edgeLeave, be16(frac)) }
         link.configure(hosts: settings.hosts, port: settings.port, key: settings.key)
         link.start()
 
@@ -1111,7 +1234,9 @@ final class Controller: NSObject, NSApplicationDelegate {
             stopPointerCapture()
             if pcMouse {
                 pcMouse = false
+                injector.edgeSide = nil
                 injector.releaseAll()
+                keyInjector.releaseAll()
             }
             if wasActive { NSSound(named: "Basso")?.play() }
         }
@@ -1130,7 +1255,9 @@ final class Controller: NSObject, NSApplicationDelegate {
                 if ptrRemote { setPointer(false, sound: false) }
                 injector.begin()
             } else {
+                injector.edgeSide = nil
                 injector.releaseAll()
+                keyInjector.releaseAll()
             }
             NSSound(named: on ? "Tink" : "Pop")?.play()
             updateUI()
@@ -1143,6 +1270,14 @@ final class Controller: NSObject, NSApplicationDelegate {
         case Msg.scroll:
             guard pcMouse, d.count >= 4 else { return }
             injector.scroll(dy: s16(d, 0), dx: s16(d, 2))
+        case Msg.rawKey:
+            guard pcMouse, d.count >= 3 else { return }
+            keyInjector.key(code: (Int(d[0]) << 8) | Int(d[1]), down: d[2] != 0)
+        case Msg.releaseAll:
+            keyInjector.releaseAll()
+        case Msg.edgeEnter:
+            guard pcMouse, d.count >= 3 else { return }
+            injector.enter(side: Int(d[0]), frac: (Int(d[1]) << 8) | Int(d[2]))
         default:
             break
         }
@@ -1308,6 +1443,8 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     /// 키 이벤트 처리. true 를 돌려주면 맥북에는 입력되지 않는다.
     func handleKey(type: CGEventType, event: CGEvent) -> Bool {
+        // PC 키보드에서 넘어와 이 앱이 넣은 입력은 건드리지 않는다
+        if event.getIntegerValueField(.eventSourceUserData) == injectedMark { return false }
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let now = ProcessInfo.processInfo.systemUptime
         let flags = event.flags.rawValue

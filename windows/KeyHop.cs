@@ -79,7 +79,8 @@ namespace KeyHop
     static class Msg
     {
         public const byte Ping = 0, Key = 1, Tap = 2, ReleaseAll = 3, MacState = 4,
-            MouseMove = 5, MouseButton = 6, Scroll = 7, PcMouseRequest = 8, PcMouseState = 9, RawKey = 10;
+            MouseMove = 5, MouseButton = 6, Scroll = 7, PcMouseRequest = 8, PcMouseState = 9, RawKey = 10,
+            EdgeEnter = 11, EdgeLeave = 12;
     }
 
     // 노트북 역할에서 쓰는 전환 단축키
@@ -134,7 +135,12 @@ namespace KeyHop
         public int PeerPort = 24900;
         public byte[] PeerKey = new byte[0];
         public bool LinkPointer;
-        public bool ShowBadge = true;      // 전환되어 있는 동안 화면 구석에 상태 표시
+        public bool ShowBadge = true;
+        // 데스크탑 역할: 마우스를 화면 끝으로 넘기면 노트북으로 이동
+        public bool EdgeEnabled;
+        public int EdgeMonitor;            // Screen.AllScreens 의 순번
+        public int EdgeSide = 1;           // 노트북이 그 모니터의 어느 쪽에 있는지: 0 왼쪽, 1 오른쪽, 2 위, 3 아래
+        public bool PmKeyboard = true;     // 마우스가 노트북에 가 있는 동안 이 PC 의 키보드도 노트북으로      // 전환되어 있는 동안 화면 구석에 상태 표시
         public Hotkey[] LaptopHotkeys =
         {
             new Hotkey(1, 0xA3, 0),   // 키보드 -> 데스크탑: 오른쪽 Ctrl 두 번
@@ -184,6 +190,10 @@ namespace KeyHop
             if (o.ContainsKey("peer_key")) c.PeerKey = Unhex(Convert.ToString(o["peer_key"]));
             if (o.ContainsKey("link_pointer")) c.LinkPointer = Convert.ToBoolean(o["link_pointer"]);
             if (o.ContainsKey("show_badge")) c.ShowBadge = Convert.ToBoolean(o["show_badge"]);
+            if (o.ContainsKey("edge_enabled")) c.EdgeEnabled = Convert.ToBoolean(o["edge_enabled"]);
+            if (o.ContainsKey("edge_monitor")) c.EdgeMonitor = Math.Max(0, Convert.ToInt32(o["edge_monitor"]));
+            if (o.ContainsKey("edge_side")) c.EdgeSide = Math.Min(3, Math.Max(0, Convert.ToInt32(o["edge_side"])));
+            if (o.ContainsKey("pm_keyboard")) c.PmKeyboard = Convert.ToBoolean(o["pm_keyboard"]);
             if (o.ContainsKey("peer_hosts"))
             {
                 IList hosts = o["peer_hosts"] as IList;
@@ -225,6 +235,10 @@ namespace KeyHop
             sb.Append("  \"peer_key\": \"" + Hex(PeerKey) + "\",\r\n");
             sb.Append("  \"link_pointer\": " + (LinkPointer ? "true" : "false") + ",\r\n");
             sb.Append("  \"show_badge\": " + (ShowBadge ? "true" : "false") + ",\r\n");
+            sb.Append("  \"edge_enabled\": " + (EdgeEnabled ? "true" : "false") + ",\r\n");
+            sb.Append("  \"edge_monitor\": " + EdgeMonitor + ",\r\n");
+            sb.Append("  \"edge_side\": " + EdgeSide + ",\r\n");
+            sb.Append("  \"pm_keyboard\": " + (PmKeyboard ? "true" : "false") + ",\r\n");
             sb.Append("  \"laptop_hotkeys\": [");
             for (int n = 0; n < LaptopHotkeys.Length; n++)
                 sb.Append((n > 0 ? ", " : "") + "[" + LaptopHotkeys[n].Kind + ", " + LaptopHotkeys[n].Vk + ", " + LaptopHotkeys[n].Mods + "]");
@@ -646,6 +660,7 @@ namespace KeyHop
         readonly Config cfg;
         public event Action StateChanged;
         public event Action<int> PcMouseRequested; // 0 끄기, 1 켜기, 2 전환
+        public event Action<int> EdgeLeft;         // 노트북 화면 끝을 넘어 돌아옴 (가장자리에서의 위치 0~65535)
         // 인증된 연결들. 가장 최근에 입력을 보낸 연결이 맨 뒤에 있고, 그것이 '현재' 연결이다.
         // (맥북과 Windows 노트북이 동시에 붙어 있을 수 있다)
         readonly List<Session> sessions = new List<Session>();
@@ -819,6 +834,13 @@ namespace KeyHop
                                 if (h != null) h(m[1]);
                             }
                             break;
+                        case Msg.EdgeLeave:
+                            if (m.Length >= 3)
+                            {
+                                Action<int> h = EdgeLeft;
+                                if (h != null) h((m[1] << 8) | m[2]);
+                            }
+                            break;
                     }
                 }
             }
@@ -904,6 +926,13 @@ namespace KeyHop
             Log.Write("마우스 보내기 종료");
         }
 
+        // 끝낼 때 커서를 원래 자리 대신 지정한 자리에 놓는다 (화면 끝을 넘어 돌아올 때)
+        public void StopAt(int x, int y)
+        {
+            saved.x = x; saved.y = y;
+            Stop();
+        }
+
         void Enqueue(byte type, int a, int b)
         {
             lock (queue)
@@ -986,6 +1015,190 @@ namespace KeyHop
                     send(e.Type, d);
                 }
             }
+        }
+    }
+
+    // 노트북을 모니터 옆에 붙어 있는 화면처럼: 마우스가 지정한 모니터의 지정한 쪽 끝을 넘어가는지 지켜본다
+    sealed class EdgeWatch
+    {
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+
+        readonly Config cfg;
+        readonly Func<bool> canCross;
+        readonly Action<int> crossed;   // 가장자리에서의 위치 (0~65535)
+        readonly Native.HookProc proc;
+        IntPtr hook = IntPtr.Zero;
+        int blockUntil;
+
+        public EdgeWatch(Config cfg, Func<bool> canCross, Action<int> crossed)
+        {
+            this.cfg = cfg;
+            this.canCross = canCross;
+            this.crossed = crossed;
+            proc = Proc;
+        }
+
+        public static Rectangle Bounds(Config cfg)
+        {
+            Screen[] all = Screen.AllScreens;
+            return all[cfg.EdgeMonitor < all.Length ? cfg.EdgeMonitor : 0].Bounds;
+        }
+
+        // 가장자리에서의 위치(0~65535)에 해당하는, 끝에서 살짝 안쪽의 화면 좌표
+        public static Point PointOnEdge(Config cfg, int frac)
+        {
+            Rectangle r = Bounds(cfg);
+            int along = cfg.EdgeSide < 2 ? r.Top + (int)((long)frac * (r.Height - 1) / 65535) : r.Left + (int)((long)frac * (r.Width - 1) / 65535);
+            switch (cfg.EdgeSide)
+            {
+                case 0: return new Point(r.Left + 2, along);
+                case 1: return new Point(r.Right - 3, along);
+                case 2: return new Point(along, r.Top + 2);
+                default: return new Point(along, r.Bottom - 3);
+            }
+        }
+
+        // 설정이 바뀌면 호출한다 (UI 스레드)
+        public void Update()
+        {
+            if (cfg.EdgeEnabled && hook == IntPtr.Zero)
+            {
+                hook = Native.SetWindowsHookEx(14, proc, Native.GetModuleHandle(null), 0);
+                if (hook == IntPtr.Zero) Log.Write("화면 끝 감시 훅 설치 실패. 오류 " + Marshal.GetLastWin32Error());
+            }
+            else if (!cfg.EdgeEnabled && hook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(hook);
+                hook = IntPtr.Zero;
+            }
+        }
+
+        // 방금 돌아온 직후에 곧바로 다시 넘어가지 않게
+        public void Cooldown() { blockUntil = Environment.TickCount + 400; }
+
+        IntPtr Proc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && wParam.ToInt32() == 0x200 && cfg.EdgeEnabled && Environment.TickCount - blockUntil >= 0)
+            {
+                Native.MSLLHOOKSTRUCT m = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                // 실제 마우스가 움직였고, 버튼을 누른 채 끄는 중이 아닐 때만
+                if ((m.flags & 1) == 0 && GetAsyncKeyState(1) >= 0 && GetAsyncKeyState(2) >= 0 && canCross())
+                {
+                    Rectangle r = Bounds(cfg);
+                    Native.POINT cur;
+                    Native.GetCursorPos(out cur);
+                    if (r.Contains(cur.x, cur.y))
+                    {
+                        bool beyond;
+                        switch (cfg.EdgeSide)
+                        {
+                            case 0: beyond = m.pt.x < r.Left; break;
+                            case 1: beyond = m.pt.x >= r.Right; break;
+                            case 2: beyond = m.pt.y < r.Top; break;
+                            default: beyond = m.pt.y >= r.Bottom; break;
+                        }
+                        if (beyond)
+                        {
+                            int frac = cfg.EdgeSide < 2
+                                ? (int)((long)(cur.y - r.Top) * 65535 / Math.Max(1, r.Height - 1))
+                                : (int)((long)(cur.x - r.Left) * 65535 / Math.Max(1, r.Width - 1));
+                            try { crossed(Math.Min(65535, Math.Max(0, frac))); }
+                            catch (Exception e) { Log.Write("화면 끝 넘기기 오류: " + e.Message); }
+                            return (IntPtr)1;
+                        }
+                    }
+                }
+            }
+            return Native.CallNextHookEx(hook, code, wParam, lParam);
+        }
+    }
+
+    // 데스크탑 역할: 마우스가 노트북에 가 있는 동안 이 PC 의 키보드도 노트북으로 보낸다
+    sealed class KeyCapture
+    {
+        readonly Config cfg;
+        readonly Func<byte, byte[], bool> send;
+        readonly Action hotkey;           // 전환 단축키가 눌렸을 때 (키를 삼키므로 직접 알아채야 한다)
+        readonly Native.HookProc proc;
+        readonly HashSet<uint> sent = new HashSet<uint>();   // 노트북으로 '눌림'을 보낸 키
+        readonly HashSet<uint> held = new HashSet<uint>();   // 지금 눌려 있는 수정 키
+        IntPtr hook = IntPtr.Zero;
+
+        public bool Active { get { return hook != IntPtr.Zero; } }
+
+        public KeyCapture(Config cfg, Func<byte, byte[], bool> send, Action hotkey)
+        {
+            this.cfg = cfg;
+            this.send = send;
+            this.hotkey = hotkey;
+            proc = Proc;
+        }
+
+        public void Start()
+        {
+            if (hook != IntPtr.Zero) return;
+            sent.Clear();
+            held.Clear();
+            hook = Native.SetWindowsHookEx(13, proc, Native.GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero) Log.Write("키보드 훅 설치 실패. 오류 " + Marshal.GetLastWin32Error());
+        }
+
+        public void Stop()
+        {
+            if (hook == IntPtr.Zero) return;
+            Native.UnhookWindowsHookEx(hook);
+            hook = IntPtr.Zero;
+            sent.Clear();
+            held.Clear();
+            send(Msg.ReleaseAll, new byte[0]);   // 노트북에 키가 눌린 채로 남지 않게
+        }
+
+        uint Mods()
+        {
+            uint m = 0;
+            foreach (uint vk in held)
+            {
+                if (vk == 0xA4 || vk == 0xA5 || vk == 0x12) m |= 1;
+                else if (vk == 0xA2 || vk == 0xA3 || vk == 0x11) m |= 2;
+                else if (vk == 0xA0 || vk == 0xA1 || vk == 0x10) m |= 4;
+                else if (vk == 0x5B || vk == 0x5C) m |= 8;
+            }
+            return m;
+        }
+
+        static bool IsModifier(uint vk)
+        {
+            return (vk >= 0xA0 && vk <= 0xA5) || vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5B || vk == 0x5C;
+        }
+
+        IntPtr Proc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                Native.KBDLLHOOKSTRUCT k = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                if ((k.flags & 0x10) == 0) // 프로그램이 넣은 입력(노트북에서 온 것 포함)은 건드리지 않는다
+                {
+                    uint vk = k.vkCode;
+                    bool down = (k.flags & 0x80) == 0, ext = (k.flags & 1) != 0;
+                    if (IsModifier(vk)) { if (down) held.Add(vk); else held.Remove(vk); }
+                    else if (down && cfg.PmHotkeyVk != 0 && vk == cfg.PmHotkeyVk && Mods() == cfg.PmHotkeyMods)
+                    {
+                        try { hotkey(); } catch { }
+                        return (IntPtr)1;
+                    }
+                    // 넘어가기 전부터 눌려 있던 키의 '뗌'은 이 PC 에 그대로 전달한다
+                    if (!down && !sent.Contains(vk)) return Native.CallNextHookEx(hook, code, wParam, lParam);
+                    if (down) sent.Add(vk); else sent.Remove(vk);
+
+                    int raw;
+                    // 한/영·한자 키와 스캔코드가 없는 키는 가상키로, 나머지는 스캔코드로 보낸다
+                    if (vk == 0x15 || vk == 0x19 || (k.scanCode & 0xFF) == 0) raw = KeyMap.Vk | (int)(vk & 0xFF);
+                    else raw = (int)(k.scanCode & 0xFF) | (ext ? KeyMap.Ext : 0);
+                    send(Msg.RawKey, new byte[] { (byte)(raw >> 8), (byte)raw, (byte)(down ? 1 : 0) });
+                    return (IntPtr)1;
+                }
+            }
+            return Native.CallNextHookEx(hook, code, wParam, lParam);
         }
     }
 
@@ -1577,16 +1790,71 @@ namespace KeyHop
             if (on == PcMouse) return;
             if (on && capture.Active) SetPointer(false);
             PcMouse = on;
-            if (!on) Injector.ReleaseButtons();
+            if (!on) { Injector.ReleaseButtons(); Injector.ReleaseKeys(); edgeSide = -1; }
             Log.Write(on ? "데스크탑 마우스 -> 노트북 시작" : "데스크탑 마우스 -> 노트북 종료");
             Raise();
         }
 
-        // 데스크탑 마우스 입력을 이 노트북에 넣는다 (수신 스레드에서 바로 호출)
+        // 데스크탑의 마우스가 화면 끝을 넘어 들어왔다: 맞은편 끝에 커서를 놓는다.
+        // side 는 데스크탑에서 본 이 노트북의 위치 (0 왼쪽, 1 오른쪽, 2 위, 3 아래)
+        volatile int edgeSide = -1;
+        int overshoot;
+
+        public void EdgeEnter(int side, int frac)
+        {
+            Rectangle b = SystemInformation.VirtualScreen;
+            int alongY = b.Top + (int)((long)frac * (b.Height - 1) / 65535), alongX = b.Left + (int)((long)frac * (b.Width - 1) / 65535);
+            switch (side)
+            {
+                case 0: Native.SetCursorPos(b.Right - 3, alongY); break;
+                case 1: Native.SetCursorPos(b.Left + 2, alongY); break;
+                case 2: Native.SetCursorPos(alongX, b.Bottom - 3); break;
+                default: Native.SetCursorPos(alongX, b.Top + 2); break;
+            }
+            overshoot = 0;
+            edgeSide = side;
+        }
+
+        // 들어온 쪽 끝에서 계속 바깥으로 밀면 데스크탑으로 돌아간다
+        void CheckEdgeLeave(int dx, int dy)
+        {
+            int side = edgeSide;
+            if (side < 0) return;
+            Rectangle b = SystemInformation.VirtualScreen;
+            Native.POINT cur;
+            Native.GetCursorPos(out cur);
+            int push; bool atEdge;
+            switch (side)
+            {
+                case 0: push = dx; atEdge = cur.x >= b.Right - 1; break;
+                case 1: push = -dx; atEdge = cur.x <= b.Left; break;
+                case 2: push = dy; atEdge = cur.y >= b.Bottom - 1; break;
+                default: push = -dy; atEdge = cur.y <= b.Top; break;
+            }
+            if (atEdge && push > 0) overshoot += push;
+            else if (push < 0 || !atEdge) overshoot = 0;
+            if (overshoot < 24) return;
+            edgeSide = -1;
+            int frac = side < 2
+                ? (int)((long)(cur.y - b.Top) * 65535 / Math.Max(1, b.Height - 1))
+                : (int)((long)(cur.x - b.Left) * 65535 / Math.Max(1, b.Width - 1));
+            frac = Math.Min(65535, Math.Max(0, frac));
+            client.Post(Msg.EdgeLeave, new byte[] { (byte)(frac >> 8), (byte)frac });
+        }
+
+        // 데스크탑 마우스·키보드 입력을 이 노트북에 넣는다 (수신 스레드에서 바로 호출)
         public void InjectMouse(byte type, byte[] d)
         {
+            if (type == Msg.ReleaseAll) { Injector.ReleaseKeys(); return; }
             if (!PcMouse) return;
-            if (type == Msg.MouseMove && d.Length >= 4) Injector.MouseMove(S16(d, 0), S16(d, 2));
+            if (type == Msg.RawKey && d.Length >= 3) Injector.RawKey((d[0] << 8) | d[1], d[2] != 0);
+            else if (type == Msg.EdgeEnter && d.Length >= 3) EdgeEnter(d[0], (d[1] << 8) | d[2]);
+            else if (type == Msg.MouseMove && d.Length >= 4)
+            {
+                int dx = S16(d, 0), dy = S16(d, 2);
+                Injector.MouseMove(dx, dy);
+                CheckEdgeLeave(dx, dy);
+            }
             else if (type == Msg.MouseButton && d.Length >= 2) Injector.MouseButton(d[0], d[1] != 0);
             else if (type == Msg.Scroll && d.Length >= 4) Injector.Scroll(S16(d, 0), S16(d, 2));
         }
@@ -1599,7 +1867,7 @@ namespace KeyHop
             KbRemote = false;
             remoteDown.Clear();
             capture.Stop();
-            if (PcMouse) { PcMouse = false; Injector.ReleaseButtons(); }
+            if (PcMouse) { PcMouse = false; edgeSide = -1; Injector.ReleaseButtons(); Injector.ReleaseKeys(); }
             Raise();
         }
 
@@ -1757,6 +2025,10 @@ namespace KeyHop
         readonly Label[] hkLabels = new Label[3];
         readonly Button[] hkButtons = new Button[3];
         readonly CheckBox link = new CheckBox();
+        readonly CheckBox pmKeyboard = new CheckBox();
+        readonly CheckBox edgeOn = new CheckBox();
+        readonly ComboBox edgeMonitor = new ComboBox();
+        readonly ComboBox edgeSide = new ComboBox();
 
         public SettingsForm(TrayApp app)
         {
@@ -1816,7 +2088,7 @@ namespace KeyHop
 
                 GroupBox mouse = new GroupBox();
                 mouse.Text = "이 PC 의 마우스로 노트북 조작";
-                mouse.SetBounds(16, y, 428, 104);
+                mouse.SetBounds(16, y, 428, 216);
                 Label hkLabel = new Label();
                 hkLabel.Text = "전환 단축키";
                 hkLabel.SetBounds(12, 27, 80, 20);
@@ -1835,8 +2107,55 @@ namespace KeyHop
                 mouse.Controls.Add(hotkey);
                 mouse.Controls.Add(clear);
                 mouse.Controls.Add(hkHelp);
+
+                pmKeyboard.Text = "마우스가 노트북에 가 있는 동안 이 PC 의 키보드도 노트북으로";
+                pmKeyboard.SetBounds(12, 100, 404, 22);
+                pmKeyboard.Checked = app.Config.PmKeyboard;
+                pmKeyboard.Click += delegate { app.Config.PmKeyboard = pmKeyboard.Checked; app.EdgeSettingsChanged(); };
+                edgeOn.Text = "마우스를 화면 끝으로 넘기면 노트북으로 이동";
+                edgeOn.SetBounds(12, 126, 404, 22);
+                edgeOn.Checked = app.Config.EdgeEnabled;
+                Label edgeLabel = new Label();
+                edgeLabel.Text = "노트북 위치";
+                edgeLabel.SetBounds(30, 155, 76, 20);
+                edgeMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
+                edgeMonitor.SetBounds(108, 152, 176, 23);
+                Screen[] screens = Screen.AllScreens;
+                for (int i = 0; i < screens.Length; i++)
+                    edgeMonitor.Items.Add("모니터 " + screens[i].DeviceName.TrimEnd('\0').Replace("\\\\.\\DISPLAY", "") + (screens[i].Primary ? " (주)" : "") + "  " + screens[i].Bounds.Width + "×" + screens[i].Bounds.Height);
+                edgeMonitor.SelectedIndex = app.Config.EdgeMonitor < screens.Length ? app.Config.EdgeMonitor : 0;
+                Label edgeOf = new Label();
+                edgeOf.Text = "의";
+                edgeOf.SetBounds(288, 155, 18, 20);
+                edgeSide.DropDownStyle = ComboBoxStyle.DropDownList;
+                edgeSide.SetBounds(308, 152, 84, 23);
+                edgeSide.Items.AddRange(new object[] { "왼쪽", "오른쪽", "위", "아래" });
+                edgeSide.SelectedIndex = app.Config.EdgeSide;
+                Label edgeHelp = new Label();
+                edgeHelp.Text = "그 끝을 넘으면 노트북으로 가고, 노트북의 반대쪽 끝을 넘으면 돌아옵니다.";
+                edgeHelp.ForeColor = SystemColors.GrayText;
+                edgeHelp.SetBounds(12, 184, 410, 20);
+                EventHandler edgeChanged = delegate
+                {
+                    app.Config.EdgeEnabled = edgeOn.Checked;
+                    app.Config.EdgeMonitor = Math.Max(0, edgeMonitor.SelectedIndex);
+                    app.Config.EdgeSide = Math.Max(0, edgeSide.SelectedIndex);
+                    edgeMonitor.Enabled = edgeSide.Enabled = edgeOn.Checked;
+                    app.EdgeSettingsChanged();
+                };
+                edgeMonitor.Enabled = edgeSide.Enabled = edgeOn.Checked;
+                edgeOn.Click += edgeChanged;
+                edgeMonitor.SelectionChangeCommitted += edgeChanged;
+                edgeSide.SelectionChangeCommitted += edgeChanged;
+                mouse.Controls.Add(pmKeyboard);
+                mouse.Controls.Add(edgeOn);
+                mouse.Controls.Add(edgeLabel);
+                mouse.Controls.Add(edgeMonitor);
+                mouse.Controls.Add(edgeOf);
+                mouse.Controls.Add(edgeSide);
+                mouse.Controls.Add(edgeHelp);
                 Controls.Add(mouse);
-                y += 112;
+                y += 224;
             }
             else
             {
@@ -2022,6 +2341,8 @@ namespace KeyHop
         object pmTarget;       // 마우스를 보내고 있는 상대 연결
         System.Windows.Forms.Timer hotkeyRetry;
         int hotkeyRetries;
+        EdgeWatch edge;
+        KeyCapture keyCap;
         readonly MenuItem updateItem = new MenuItem("");
         bool updateBusy, updateNotified;
 
@@ -2081,6 +2402,13 @@ namespace KeyHop
             tray.DoubleClick += delegate { ShowSettings(); };
             tray.Visible = true;
             StartUpdateChecks();
+            if (Program.ShowSettingsAtStart)
+            {
+                System.Windows.Forms.Timer st = new System.Windows.Forms.Timer();
+                st.Interval = 500;
+                st.Tick += delegate { st.Stop(); ShowSettings(); };
+                st.Start();
+            }
 
             if (cfg.IsLaptop)
             {
@@ -2117,6 +2445,16 @@ namespace KeyHop
                 {
                     try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(mode); }); } catch { }
                 };
+                server.EdgeLeft += delegate(int frac)
+                {
+                    try { ui.BeginInvoke((MethodInvoker)delegate { ReturnByEdge(frac); }); } catch { }
+                };
+                keyCap = new KeyCapture(cfg, server.Send, delegate
+                {
+                    try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(0); }); } catch { }
+                });
+                edge = new EdgeWatch(cfg, delegate { return server.Connected && !pcMouse.Active; }, EnterByEdge);
+                edge.Update();
                 ui.Hotkey += delegate { SetPcMouse(2); };
                 if (!RegisterHotkey())
                 {
@@ -2224,7 +2562,7 @@ namespace KeyHop
 
         void Cleanup()
         {
-            if (pcMouse != null) pcMouse.Stop();
+            if (pcMouse != null) StopPcMouse();
             if (laptop != null) laptop.Uninstall();
             tray.Visible = false;
         }
@@ -2276,7 +2614,7 @@ namespace KeyHop
         void OnServerState()
         {
             // 마우스를 보내던 상대가 끊기거나 바뀌면 마우스를 이 PC 로 되돌린다
-            if (pcMouse.Active && server.Current != pmTarget) pcMouse.Stop();
+            if (pcMouse.Active && server.Current != pmTarget) StopPcMouse();
             Refresh();
         }
 
@@ -2288,9 +2626,47 @@ namespace KeyHop
             {
                 pmTarget = server.Current;
                 if (!pcMouse.Start()) System.Media.SystemSounds.Beep.Play();
+                else if (Config.PmKeyboard) keyCap.Start();
             }
-            else pcMouse.Stop();
+            else StopPcMouse();
             Refresh();
+        }
+
+        void StopPcMouse()
+        {
+            if (keyCap != null) keyCap.Stop();
+            pcMouse.Stop();
+            if (edge != null) edge.Cooldown();
+        }
+
+        // 마우스가 화면 끝을 넘어갔다: 마우스(와 키보드)를 노트북으로 보내고, 어디로 들어갈지 알려 준다
+        void EnterByEdge(int frac)
+        {
+            SetPcMouse(1);
+            if (pcMouse.Active)
+                server.Send(Msg.EdgeEnter, new byte[] { (byte)Config.EdgeSide, (byte)(frac >> 8), (byte)frac });
+        }
+
+        // 노트북 화면 끝을 넘어 돌아왔다: 넘어갔던 끝의 같은 높이에 커서를 놓는다
+        void ReturnByEdge(int frac)
+        {
+            if (!pcMouse.Active) return;
+            Point p = EdgeWatch.PointOnEdge(Config, frac);
+            if (keyCap != null) keyCap.Stop();
+            pcMouse.StopAt(p.X, p.Y);
+            edge.Cooldown();
+            Refresh();
+        }
+
+        // 설정 창에서 화면 끝 넘기기 설정을 바꿨을 때
+        public void EdgeSettingsChanged()
+        {
+            try { Config.Save(); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+            if (edge != null) edge.Update();
+            if (keyCap != null && pcMouse.Active)
+            {
+                if (Config.PmKeyboard) keyCap.Start(); else keyCap.Stop();
+            }
         }
 
         public bool SetPcMouseHotkey(uint mods, uint vk)
@@ -2424,6 +2800,8 @@ namespace KeyHop
             instance = null;
         }
 
+        public static bool ShowSettingsAtStart;   // --settings: 시작하자마자 설정 창을 연다
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -2431,6 +2809,7 @@ namespace KeyHop
             string customDir = null;
             for (int i = 0; i + 1 < args.Length; i++)
                 if (args[i] == "--config-dir") customDir = Path.GetFullPath(args[i + 1]);
+            ShowSettingsAtStart = Array.IndexOf(args, "--settings") >= 0;
 
             bool first;
             string name = "KeyHop.SingleInstance" + (customDir == null ? "" : "." + customDir.ToLowerInvariant().GetHashCode());
