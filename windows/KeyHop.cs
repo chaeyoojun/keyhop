@@ -1185,18 +1185,22 @@ namespace KeyHop
                 float hx = -hw / 2 - 5 * scale, hy = -hh / 2;
                 g.DrawImage(head, hx, hy, hw, hh);
 
-                // 눈: 평소엔 동그란 눈, 가끔 깜빡이고, 가끔 웃는 눈(^ ^)
-                double e = t % 7.0;
+                // 눈 (12초 주기): 평소엔 동그란 눈, 가끔 깜빡임, 웃는 눈(^ ^), 윙크, 놀란 눈
+                double e = t % 12.0;
                 bool happy = e >= 4.2 && e < 5.6;
+                bool wink = e >= 7.6 && e < 8.4;
+                bool surprised = e >= 9.6 && e < 10.65;
                 double open = 1;
-                foreach (double at in new double[] { 2.6, 6.4 })
+                foreach (double at in new double[] { 2.6, 6.4, 11.3 })
                     if (e >= at && e < at + 0.2) open = Math.Max(0.12, Math.Abs(e - at - 0.1) / 0.1);
                 Color eyeColor = Color.FromArgb(255, 186, 58);
                 float rx = hw * 0.061f, ry = hw * 0.087f;
-                foreach (float fx in new float[] { 0.333f, 0.644f })
+                if (surprised) { rx *= 1.4f; ry *= 1.15f; }
+                float[] eyeX = { 0.333f, 0.644f };
+                for (int n = 0; n < 2; n++)
                 {
-                    float ex = hx + hw * fx, ey = hy + hh * 0.47f;
-                    if (happy)
+                    float ex = hx + hw * eyeX[n], ey = hy + hh * 0.47f;
+                    if (happy || (wink && n == 1))
                     {
                         using (Pen ep = new Pen(eyeColor, hw * 0.045f))
                         {

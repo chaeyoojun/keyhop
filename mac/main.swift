@@ -609,12 +609,27 @@ final class Badge {
             head.contentsGravity = .resizeAspect
             body.addSublayer(head)
 
-            // 눈: 평소엔 동그란 눈, 가끔 깜빡이고, 가끔 웃는 눈(^ ^). 7초 주기.
+            // 눈 (12초 주기): 평소엔 동그란 눈, 가끔 깜빡임, 웃는 눈(^ ^), 윙크(오른쪽 눈), 놀란 눈
             let eyeColor = NSColor(calibratedRed: 1.0, green: 0.73, blue: 0.23, alpha: 1).cgColor
             let rx = hw * 0.061, ry = hw * 0.087
-            let period = 7.0
-            for fx in [CGFloat(0.333), 0.644] {
+            let period = 12.0
+            // (시각, 값) 목록으로 반복 애니메이션을 만든다
+            func keyframes(_ keyPath: String, _ points: [(Double, Double)]) -> CAKeyframeAnimation {
+                let a = CAKeyframeAnimation(keyPath: keyPath)
+                a.values = points.map { $0.1 }
+                a.keyTimes = points.map { NSNumber(value: $0.0 / period) }
+                a.duration = period
+                a.repeatCount = .infinity
+                return a
+            }
+            let eyeXs: [CGFloat] = [0.333, 0.644]
+            for (n, fx) in eyeXs.enumerated() {
                 let center = CGPoint(x: head.frame.minX + hw * fx, y: head.frame.maxY - hh * 0.47)
+                // 웃는 눈으로 바뀌는 구간: 둘 다 4.2~5.6초, 오른쪽 눈은 윙크로 7.6~8.4초에도
+                var arcShown: [(Double, Double)] = [(0, 0), (4.15, 0), (4.2, 1), (5.6, 1), (5.65, 0)]
+                if n == 1 { arcShown += [(7.55, 0), (7.6, 1), (8.4, 1), (8.45, 0)] }
+                arcShown.append((period, 0))
+
                 // 동그란 눈
                 let eye = CAShapeLayer()
                 eye.frame = CGRect(x: center.x - rx, y: center.y - ry, width: rx * 2, height: ry * 2)
@@ -624,20 +639,19 @@ final class Badge {
                 eye.shadowOpacity = 0.8
                 eye.shadowRadius = 2
                 eye.shadowOffset = .zero
-                let blink = CAKeyframeAnimation(keyPath: "transform.scale.y")
-                blink.values = [1, 1, 0.12, 1, 1, 0.12, 1, 1]
-                blink.keyTimes = [0, 2.6, 2.7, 2.8, 6.4, 6.5, 6.6, 7.0].map { NSNumber(value: $0 / period) }
-                blink.duration = period
-                blink.repeatCount = .infinity
-                eye.add(blink, forKey: "blink")
-                let hide = CAKeyframeAnimation(keyPath: "opacity")
-                hide.values = [1, 1, 0, 0, 1, 1]
-                hide.keyTimes = [0, 4.15, 4.2, 5.6, 5.65, 7.0].map { NSNumber(value: $0 / period) }
-                hide.duration = period
-                hide.repeatCount = .infinity
-                eye.add(hide, forKey: "hide")
+                // 세로 크기: 깜빡임(2.6, 6.4, 11.3초)과 놀란 눈(9.6~10.65초)
+                eye.add(keyframes("transform.scale.y", [
+                    (0, 1), (2.6, 1), (2.7, 0.12), (2.8, 1), (6.4, 1), (6.5, 0.12), (6.6, 1),
+                    (9.55, 1), (9.65, 1.15), (10.6, 1.15), (10.7, 1), (11.3, 1), (11.4, 0.12), (11.5, 1), (period, 1),
+                ]), forKey: "scaleY")
+                // 가로 크기: 놀란 눈
+                eye.add(keyframes("transform.scale.x", [
+                    (0, 1), (9.55, 1), (9.65, 1.4), (10.6, 1.4), (10.7, 1), (period, 1),
+                ]), forKey: "scaleX")
+                eye.add(keyframes("opacity", arcShown.map { ($0.0, 1 - $0.1) }), forKey: "hide")
                 body.addSublayer(eye)
-                // 웃는 눈
+
+                // 웃는 눈 / 윙크
                 let smile = CAShapeLayer()
                 let sp = CGMutablePath()
                 sp.addArc(center: CGPoint(x: center.x, y: center.y - ry * 0.35), radius: rx * 1.15,
@@ -648,12 +662,7 @@ final class Badge {
                 smile.lineWidth = hw * 0.045
                 smile.lineCap = .round
                 smile.opacity = 0
-                let showSmile = CAKeyframeAnimation(keyPath: "opacity")
-                showSmile.values = [0, 0, 1, 1, 0, 0]
-                showSmile.keyTimes = [0, 4.15, 4.2, 5.6, 5.65, 7.0].map { NSNumber(value: $0 / period) }
-                showSmile.duration = period
-                showSmile.repeatCount = .infinity
-                smile.add(showSmile, forKey: "show")
+                smile.add(keyframes("opacity", arcShown), forKey: "show")
                 body.addSublayer(smile)
             }
 
