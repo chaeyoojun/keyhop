@@ -986,99 +986,52 @@ namespace KeyHop
         }
     }
 
-    // 앱 아이콘: 키 두 개와 그 사이를 건너뛰는 화살표
+    // 트레이 아이콘: 상태 색 바탕 위에 캐릭터 머리 (head.png 는 실행 파일에 포함된다)
     static class Logo
     {
-        public static readonly Color BrandTop = Color.FromArgb(124, 108, 255);
-        public static readonly Color BrandBottom = Color.FromArgb(72, 52, 222);
+        static Image head;
 
-        static GraphicsPath Rounded(float x, float y, float w, float h, float r)
+        static Image Head()
         {
-            GraphicsPath p = new GraphicsPath();
-            float d = r * 2;
-            p.AddArc(x, y, d, d, 180, 90);
-            p.AddArc(x + w - d, y, d, d, 270, 90);
-            p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-            p.AddArc(x, y + h - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
+            if (head == null)
+            {
+                try
+                {
+                    using (Stream st = typeof(Logo).Assembly.GetManifestResourceStream("KeyHop.head.png"))
+                        if (st != null) head = Image.FromStream(st);
+                }
+                catch { }
+            }
+            return head;
         }
 
-        // inset: 바탕 둘레의 여백 비율 (맥 아이콘은 여백을 둔다)
-        public static Bitmap Render(int size, Color top, Color bottom, float inset)
+        public static Bitmap Render(int size, Color color)
         {
             Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
-                float o = size * inset, w = size - 2 * o;
-                using (GraphicsPath bg = Rounded(o, o, w, w, w * 0.225f))
-                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(o, o - 1, w, w + 2), top, bottom, 90f))
-                    g.FillPath(b, bg);
-                // 키 두 개: 왼쪽(출발)은 반투명, 오른쪽(도착)은 흰색
-                using (GraphicsPath k1 = Rounded(o + w * 0.15f, o + w * 0.53f, w * 0.30f, w * 0.30f, w * 0.07f))
-                using (SolidBrush b1 = new SolidBrush(Color.FromArgb(150, 255, 255, 255)))
-                    g.FillPath(b1, k1);
-                using (GraphicsPath k2 = Rounded(o + w * 0.55f, o + w * 0.53f, w * 0.30f, w * 0.30f, w * 0.07f))
-                using (SolidBrush b2 = new SolidBrush(Color.White))
-                    g.FillPath(b2, k2);
-                // 왼쪽 키에서 오른쪽 키로 건너뛰는 화살표
-                using (Pen pen = new Pen(Color.White, w * 0.065f))
+                float d = size * 0.45f;
+                using (GraphicsPath p = new GraphicsPath())
                 {
-                    pen.StartCap = LineCap.Round;
-                    pen.EndCap = LineCap.Flat;
-                    g.DrawArc(pen, o + w * 0.30f, o + w * 0.20f, w * 0.40f, w * 0.50f, 180f, 168f);
+                    p.AddArc(0, 0, d, d, 180, 90);
+                    p.AddArc(size - d, 0, d, d, 270, 90);
+                    p.AddArc(size - d, size - d, d, d, 0, 90);
+                    p.AddArc(0, size - d, d, d, 90, 90);
+                    p.CloseFigure();
+                    using (SolidBrush b = new SolidBrush(color)) g.FillPath(b, p);
                 }
-                PointF[] tip =
+                Image h = Head();
+                if (h != null)
                 {
-                    new PointF(o + w * 0.60f, o + w * 0.385f),
-                    new PointF(o + w * 0.80f, o + w * 0.385f),
-                    new PointF(o + w * 0.70f, o + w * 0.50f)
-                };
-                using (SolidBrush wb = new SolidBrush(Color.White)) g.FillPolygon(wb, tip);
+                    float w = size * 0.90f, hh = w * h.Height / h.Width;
+                    g.DrawImage(h, (size - w) / 2, (size - hh) / 2, w, hh);
+                }
             }
             return bmp;
-        }
-
-        static byte[] Png(int size, float inset)
-        {
-            using (Bitmap b = Render(size, BrandTop, BrandBottom, inset))
-            using (MemoryStream ms = new MemoryStream())
-            {
-                b.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                return ms.ToArray();
-            }
-        }
-
-        // 저장소에 넣어 두는 아이콘 파일을 만든다: keyhop.ico (Windows), AppIcon.png (맥), icon.png (미리보기)
-        public static void Export(string dir)
-        {
-            Directory.CreateDirectory(dir);
-            File.WriteAllBytes(Path.Combine(dir, "icon.png"), Png(512, 0f));
-            File.WriteAllBytes(Path.Combine(dir, "AppIcon.png"), Png(1024, 0.098f));
-
-            int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 128, 256 };
-            List<byte[]> images = new List<byte[]>();
-            foreach (int s in sizes) images.Add(Png(s, 0f));
-            using (FileStream fs = File.Create(Path.Combine(dir, "keyhop.ico")))
-            using (BinaryWriter w = new BinaryWriter(fs))
-            {
-                w.Write((ushort)0); w.Write((ushort)1); w.Write((ushort)sizes.Length);
-                int offset = 6 + 16 * sizes.Length;
-                for (int i = 0; i < sizes.Length; i++)
-                {
-                    w.Write((byte)(sizes[i] == 256 ? 0 : sizes[i]));
-                    w.Write((byte)(sizes[i] == 256 ? 0 : sizes[i]));
-                    w.Write((byte)0); w.Write((byte)0);
-                    w.Write((ushort)1); w.Write((ushort)32);
-                    w.Write(images[i].Length);
-                    w.Write(offset);
-                    offset += images[i].Length;
-                }
-                foreach (byte[] img in images) w.Write(img);
-            }
         }
     }
 
@@ -2048,7 +2001,7 @@ namespace KeyHop
             tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
             if (settings != null && !settings.IsDisposed) settings.RefreshAll();
 
-            using (Bitmap bmp = Logo.Render(32, color, color, 0f))
+            using (Bitmap bmp = Logo.Render(32, color))
             {
                 IntPtr h = bmp.GetHicon();
                 tray.Icon = Icon.FromHandle(h);
@@ -2092,10 +2045,7 @@ namespace KeyHop
             // --config-dir <폴더>: 설정 폴더를 따로 지정 (시험용. 한 PC 에서 두 역할을 동시에 띄울 수 있다)
             string customDir = null;
             for (int i = 0; i + 1 < args.Length; i++)
-            {
                 if (args[i] == "--config-dir") customDir = Path.GetFullPath(args[i + 1]);
-                if (args[i] == "--export-icons") { Logo.Export(Path.GetFullPath(args[i + 1])); return; } // 아이콘 파일 생성용
-            }
 
             bool first;
             string name = "KeyHop.SingleInstance" + (customDir == null ? "" : "." + customDir.ToLowerInvariant().GetHashCode());
