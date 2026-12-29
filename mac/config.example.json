@@ -1,0 +1,5 @@
+{
+  "hosts": ["MY-PC.local", "192.168.0.10"],
+  "port": 24900,
+  "key": "Windows 쪽 config.json 의 key 와 같은 64자리 16진수"
+}
