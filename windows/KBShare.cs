@@ -1,4 +1,6 @@
-// KBShare (Windows 수신기): 맥북에서 보낸 키 입력을 받아 이 PC에 그대로 입력한다.
+// KBShare (Windows): 맥북과 키보드·마우스를 주고받는 트레이 프로그램.
+//  - 맥북 키보드/트랙패드 입력을 받아 이 PC 에 입력한다.
+//  - 이 PC 의 마우스를 맥북으로 보낸다 (단축키 또는 트레이 메뉴로 전환).
 // 빌드: build.cmd  (Windows 기본 내장 .NET Framework 컴파일러 사용, 추가 설치 없음)
 using System;
 using System.Collections.Generic;
@@ -19,10 +21,35 @@ using Microsoft.Win32;
 
 namespace KBShare
 {
+    static class Native
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int x, y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr dwExtraInfo; }
+
+        public delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+        [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr hMod, uint threadId);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
+    }
+
     static class Log
     {
         static readonly object Gate = new object();
         public static string PathName;
+
+        static string lastMsg;
+        static DateTime lastAt;
 
         public static void Write(string msg)
         {
@@ -30,6 +57,11 @@ namespace KBShare
             {
                 lock (Gate)
                 {
+                    // 같은 내용이 반복되면(예: 버전이 다른 맥북이 1초마다 재접속) 1분에 한 번만 남긴다
+                    DateTime now = DateTime.Now;
+                    if (msg == lastMsg && (now - lastAt).TotalSeconds < 60) return;
+                    lastMsg = msg;
+                    lastAt = now;
                     File.AppendAllText(PathName, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + "\r\n");
                 }
             }
@@ -37,10 +69,20 @@ namespace KBShare
         }
     }
 
+    // 프로토콜 메시지 종류
+    static class Msg
+    {
+        public const byte Ping = 0, Key = 1, Tap = 2, ReleaseAll = 3, MacState = 4,
+            MouseMove = 5, MouseButton = 6, Scroll = 7, PcMouseRequest = 8, PcMouseState = 9;
+    }
+
     sealed class Config
     {
+        public string FilePath;
         public int Port = 24900;
         public byte[] Key;
+        public uint PmHotkeyMods = 3;      // Ctrl+Alt
+        public uint PmHotkeyVk = 0x4D;     // M
         public Dictionary<string, string> Modifiers = DefaultModifiers();
 
         public static Dictionary<string, string> DefaultModifiers()
@@ -54,30 +96,19 @@ namespace KBShare
             m["rctrl"] = "rctrl";
             m["lshift"] = "lshift";
             m["rshift"] = "rshift";
-            m["caps"] = "hangul";
+            m["caps"] = "caps";
             return m;
         }
 
         public static Config LoadOrCreate(string path)
         {
             Config c = new Config();
+            c.FilePath = path;
             if (!File.Exists(path))
             {
                 c.Key = new byte[32];
                 using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(c.Key);
-                StringBuilder sb = new StringBuilder();
-                sb.Append("{\r\n");
-                sb.Append("  \"port\": " + c.Port + ",\r\n");
-                sb.Append("  \"key\": \"" + Hex(c.Key) + "\",\r\n");
-                sb.Append("  \"modifiers\": {\r\n");
-                int i = 0;
-                foreach (KeyValuePair<string, string> kv in c.Modifiers)
-                {
-                    i++;
-                    sb.Append("    \"" + kv.Key + "\": \"" + kv.Value + "\"" + (i < c.Modifiers.Count ? "," : "") + "\r\n");
-                }
-                sb.Append("  }\r\n}\r\n");
-                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                c.Save();
                 return c;
             }
 
@@ -85,6 +116,8 @@ namespace KBShare
             if (o.ContainsKey("port")) c.Port = Convert.ToInt32(o["port"]);
             c.Key = Unhex(Convert.ToString(o["key"]));
             if (c.Key.Length != 32) throw new Exception("config.json 의 key 는 64자리 16진수여야 합니다.");
+            if (o.ContainsKey("pc_mouse_hotkey_mods")) c.PmHotkeyMods = Convert.ToUInt32(o["pc_mouse_hotkey_mods"]);
+            if (o.ContainsKey("pc_mouse_hotkey_vk")) c.PmHotkeyVk = Convert.ToUInt32(o["pc_mouse_hotkey_vk"]);
             if (o.ContainsKey("modifiers"))
             {
                 Dictionary<string, object> m = o["modifiers"] as Dictionary<string, object>;
@@ -93,6 +126,52 @@ namespace KBShare
                         c.Modifiers[kv.Key.ToLowerInvariant()] = Convert.ToString(kv.Value).ToLowerInvariant();
             }
             return c;
+        }
+
+        public void Save()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\r\n");
+            sb.Append("  \"port\": " + Port + ",\r\n");
+            sb.Append("  \"key\": \"" + Hex(Key) + "\",\r\n");
+            sb.Append("  \"pc_mouse_hotkey_mods\": " + PmHotkeyMods + ",\r\n");
+            sb.Append("  \"pc_mouse_hotkey_vk\": " + PmHotkeyVk + ",\r\n");
+            sb.Append("  \"modifiers\": {\r\n");
+            int i = 0;
+            foreach (KeyValuePair<string, string> kv in Modifiers)
+            {
+                i++;
+                sb.Append("    \"" + kv.Key + "\": \"" + kv.Value + "\"" + (i < Modifiers.Count ? "," : "") + "\r\n");
+            }
+            sb.Append("  }\r\n}\r\n");
+            File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        // 맥북 앱에 붙여 넣는 연결 코드: 이 PC 의 주소·포트·암호화 키
+        public string PairingCode()
+        {
+            List<string> hosts = new List<string>();
+            hosts.Add(Environment.MachineName + ".local");
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    if (props.GatewayAddresses.Count == 0) continue; // 가상 어댑터 제외
+                    foreach (UnicastIPAddressInformation a in props.UnicastAddresses)
+                        if (a.Address.AddressFamily == AddressFamily.InterNetwork) hosts.Add(a.Address.ToString());
+                }
+            }
+            catch { }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"h\":[");
+            for (int i = 0; i < hosts.Count; i++) sb.Append((i > 0 ? "," : "") + "\"" + hosts[i] + "\"");
+            sb.Append("],\"p\":" + Port + ",\"k\":\"" + Hex(Key) + "\"}");
+            string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString()));
+            return "KBS1-" + b64.Replace('+', '-').Replace('/', '_').TrimEnd('=');
         }
 
         public static string Hex(byte[] b)
@@ -179,6 +258,7 @@ namespace KBShare
         }
     }
 
+    // 맥북에서 받은 키·마우스 입력을 이 PC 에 넣는다
     static class Injector
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -201,9 +281,13 @@ namespace KBShare
         static extern uint SendInput(uint n, INPUT[] inputs, int size);
 
         const uint KEYEVENTF_EXTENDEDKEY = 1, KEYEVENTF_KEYUP = 2, KEYEVENTF_SCANCODE = 8;
+        const uint MOUSEEVENTF_MOVE = 0x1, MOUSEEVENTF_WHEEL = 0x800, MOUSEEVENTF_HWHEEL = 0x1000;
+        static readonly uint[] ButtonDown = { 0x2, 0x8, 0x20, 0x80, 0x80 };
+        static readonly uint[] ButtonUp = { 0x4, 0x10, 0x40, 0x100, 0x100 };
 
         static readonly object Gate = new object();
         static readonly HashSet<int> Down = new HashSet<int>();
+        static readonly HashSet<int> ButtonsDown = new HashSet<int>();
         static DateTime lastTap = DateTime.MinValue;
 
         static void Send(int code, bool down)
@@ -224,6 +308,17 @@ namespace KBShare
             }
             if (SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))) == 0)
                 Log.Write("SendInput 실패 (관리자 권한 창이 앞에 있으면 입력이 막힙니다). 오류 " + Marshal.GetLastWin32Error());
+        }
+
+        static void SendMouse(uint flags, int dx, int dy, int data)
+        {
+            INPUT[] inp = new INPUT[1];
+            inp[0].type = 0;
+            inp[0].U.mi.dx = dx;
+            inp[0].U.mi.dy = dy;
+            inp[0].U.mi.mouseData = unchecked((uint)data);
+            inp[0].U.mi.dwFlags = flags;
+            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
         public static void Key(int macCode, bool down)
@@ -253,7 +348,29 @@ namespace KBShare
             }
         }
 
-        public static void ReleaseAll()
+        public static void MouseMove(int dx, int dy)
+        {
+            SendMouse(MOUSEEVENTF_MOVE, dx, dy, 0);
+        }
+
+        public static void MouseButton(int button, bool down)
+        {
+            if (button < 0 || button > 4) return;
+            lock (Gate)
+            {
+                if (down) ButtonsDown.Add(button);
+                else if (!ButtonsDown.Remove(button)) return;
+                SendMouse(down ? ButtonDown[button] : ButtonUp[button], 0, 0, button == 3 ? 1 : button == 4 ? 2 : 0);
+            }
+        }
+
+        public static void Scroll(int dy, int dx)
+        {
+            if (dy != 0) SendMouse(MOUSEEVENTF_WHEEL, 0, 0, dy);
+            if (dx != 0) SendMouse(MOUSEEVENTF_HWHEEL, 0, 0, dx);
+        }
+
+        public static void ReleaseKeys()
         {
             lock (Gate)
             {
@@ -261,20 +378,156 @@ namespace KBShare
                 Down.Clear();
             }
         }
+
+        public static void ReleaseButtons()
+        {
+            lock (Gate)
+            {
+                foreach (int b in ButtonsDown) SendMouse(ButtonUp[b], 0, 0, b == 3 ? 1 : b == 4 ? 2 : 0);
+                ButtonsDown.Clear();
+            }
+        }
+    }
+
+    // 암호화된 연결 하나. 프레임: 길이(2) + IV(16) + AES-256-CBC(순번(8)+종류(1)+데이터) + HMAC-SHA256(32)
+    sealed class Session
+    {
+        public readonly string Peer;
+        public int MacState; // bit0: 맥북 키보드 -> PC, bit1: 맥북 포인터 -> PC
+        readonly NetworkStream stream;
+        readonly object wlock = new object();
+        readonly byte[] txEnc, txMac, rxEnc, rxMac;
+        ulong txSeq, rxSeq;
+
+        public Session(string peer, NetworkStream s, byte[] psk, byte[] nonces)
+        {
+            Peer = peer;
+            stream = s;
+            rxEnc = Derive(psk, "c2s-enc", nonces);
+            rxMac = Derive(psk, "c2s-mac", nonces);
+            txEnc = Derive(psk, "s2c-enc", nonces);
+            txMac = Derive(psk, "s2c-mac", nonces);
+        }
+
+        static byte[] Derive(byte[] psk, string label, byte[] nonces)
+        {
+            byte[] l = Encoding.ASCII.GetBytes(label);
+            using (HMACSHA256 h = new HMACSHA256(psk))
+            {
+                h.TransformBlock(l, 0, l.Length, null, 0);
+                h.TransformFinalBlock(nonces, 0, nonces.Length);
+                return h.Hash;
+            }
+        }
+
+        public static byte[] ReadExact(Stream s, int n)
+        {
+            byte[] b = new byte[n];
+            int off = 0;
+            while (off < n)
+            {
+                int r = s.Read(b, off, n - off);
+                if (r <= 0) throw new EndOfStreamException();
+                off += r;
+            }
+            return b;
+        }
+
+        public bool Send(byte type, byte[] data)
+        {
+            try
+            {
+                lock (wlock)
+                {
+                    txSeq++;
+                    byte[] pt = new byte[9 + data.Length];
+                    for (int i = 0; i < 8; i++) pt[i] = (byte)(txSeq >> (56 - 8 * i));
+                    pt[8] = type;
+                    Buffer.BlockCopy(data, 0, pt, 9, data.Length);
+                    byte[] iv, ct;
+                    using (Aes aes = Aes.Create())
+                    {
+                        aes.Mode = CipherMode.CBC;
+                        aes.Padding = PaddingMode.PKCS7;
+                        aes.Key = txEnc;
+                        aes.GenerateIV();
+                        iv = aes.IV;
+                        using (ICryptoTransform e = aes.CreateEncryptor()) ct = e.TransformFinalBlock(pt, 0, pt.Length);
+                    }
+                    int len = 16 + ct.Length + 32;
+                    byte[] frame = new byte[2 + len];
+                    frame[0] = (byte)(len >> 8);
+                    frame[1] = (byte)len;
+                    Buffer.BlockCopy(iv, 0, frame, 2, 16);
+                    Buffer.BlockCopy(ct, 0, frame, 18, ct.Length);
+                    using (HMACSHA256 h = new HMACSHA256(txMac))
+                    {
+                        byte[] tag = h.ComputeHash(frame, 2, 16 + ct.Length);
+                        Buffer.BlockCopy(tag, 0, frame, 18 + ct.Length, 32);
+                    }
+                    stream.Write(frame, 0, frame.Length);
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // 다음 메시지를 읽는다. 돌려주는 배열: [0] = 종류, 나머지 = 데이터
+        public byte[] Receive()
+        {
+            byte[] hdr = ReadExact(stream, 2);
+            int len = (hdr[0] << 8) | hdr[1];
+            if (len < 16 + 16 + 32 || len > 512 || (len - 48) % 16 != 0) throw new Exception("잘못된 프레임");
+            byte[] body = ReadExact(stream, len);
+
+            byte[] tag;
+            using (HMACSHA256 h = new HMACSHA256(rxMac)) tag = h.ComputeHash(body, 0, len - 32);
+            int diff = 0;
+            for (int i = 0; i < 32; i++) diff |= tag[i] ^ body[len - 32 + i];
+            if (diff != 0) throw new Exception("인증 실패 (키가 다릅니다)");
+
+            byte[] pt;
+            using (Aes aes = Aes.Create())
+            {
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = rxEnc;
+                byte[] iv = new byte[16];
+                Buffer.BlockCopy(body, 0, iv, 0, 16);
+                aes.IV = iv;
+                using (ICryptoTransform d = aes.CreateDecryptor()) pt = d.TransformFinalBlock(body, 16, len - 48);
+            }
+            if (pt.Length < 9) throw new Exception("잘못된 메시지");
+            ulong seq = 0;
+            for (int i = 0; i < 8; i++) seq = (seq << 8) | pt[i];
+            if (seq <= rxSeq) throw new Exception("순서 오류 (재전송 차단)");
+            rxSeq = seq;
+
+            byte[] msg = new byte[pt.Length - 8];
+            Buffer.BlockCopy(pt, 8, msg, 0, msg.Length);
+            return msg;
+        }
     }
 
     sealed class Server
     {
         readonly Config cfg;
         public event Action StateChanged;
-        int connected;   // 인증된 연결 수
-        int remoteMode;  // 맥북 키보드를 넘겨받는 중인 연결 수
-
-        public bool Connected { get { return Thread.VolatileRead(ref connected) > 0; } }
-        public bool RemoteMode { get { return Thread.VolatileRead(ref remoteMode) > 0; } }
+        public event Action<int> PcMouseRequested; // 0 끄기, 1 켜기, 2 전환
+        volatile Session current;
         public string Error;
 
         public Server(Config cfg) { this.cfg = cfg; }
+
+        public bool Connected { get { return current != null; } }
+        public string Peer { get { Session s = current; return s == null ? null : s.Peer; } }
+        public int MacState { get { Session s = current; return s == null ? 0 : s.MacState; } }
+
+        public bool Send(byte type, byte[] data)
+        {
+            Session s = current;
+            return s != null && s.Send(type, data);
+        }
 
         public void Start()
         {
@@ -322,34 +575,17 @@ namespace KBShare
             }
         }
 
-        static byte[] ReadExact(Stream s, int n)
+        static int S16(byte[] m, int off)
         {
-            byte[] b = new byte[n];
-            int off = 0;
-            while (off < n)
-            {
-                int r = s.Read(b, off, n - off);
-                if (r <= 0) throw new EndOfStreamException();
-                off += r;
-            }
-            return b;
-        }
-
-        static byte[] Mac(byte[] key, byte[] label, byte[] a, int aLen)
-        {
-            using (HMACSHA256 h = new HMACSHA256(key))
-            {
-                if (label != null) h.TransformBlock(label, 0, label.Length, null, 0);
-                h.TransformFinalBlock(a, 0, aLen);
-                return h.Hash;
-            }
+            return (short)((m[off] << 8) | m[off + 1]);
         }
 
         void Handle(TcpClient client)
         {
             string peer = "?";
-            bool authed = false, remote = false;
-            System.Threading.Timer keepalive = null;
+            bool authed = false;
+            Session sess = null;
+            System.Threading.Timer ping = null;
             try
             {
                 peer = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
@@ -358,86 +594,67 @@ namespace KBShare
                 client.SendTimeout = 3000;
                 NetworkStream s = client.GetStream();
 
-                // 핸드셰이크: "KBS1" + 클라이언트 난수 16바이트 -> 서버 난수 16바이트
-                byte[] hello = ReadExact(s, 20);
-                if (hello[0] != 'K' || hello[1] != 'B' || hello[2] != 'S' || hello[3] != '1')
-                    throw new Exception("프로토콜 불일치");
+                // 핸드셰이크: "KBS2" + 클라이언트 난수 16바이트 -> 서버 난수 16바이트
+                byte[] hello = Session.ReadExact(s, 20);
+                if (hello[0] != 'K' || hello[1] != 'B' || hello[2] != 'S' || hello[3] != '2')
+                    throw new Exception("프로토콜 불일치 (맥북 앱과 버전이 다를 수 있습니다)");
                 byte[] nonces = new byte[32];
                 Buffer.BlockCopy(hello, 4, nonces, 0, 16);
                 byte[] sn = new byte[16];
                 using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(sn);
                 Buffer.BlockCopy(sn, 0, nonces, 16, 16);
-                object wlock = new object();
-                lock (wlock) s.Write(sn, 0, 16);
+                s.Write(sn, 0, 16);
+                sess = new Session(peer, s, cfg.Key, nonces);
 
-                byte[] encKey = Mac(cfg.Key, Encoding.ASCII.GetBytes("enc"), nonces, 32);
-                byte[] macKey = Mac(cfg.Key, Encoding.ASCII.GetBytes("mac"), nonces, 32);
-
-                // 맥북 쪽이 연결 끊김을 빨리 알아채도록 1초마다 1바이트를 보낸다
-                keepalive = new System.Threading.Timer(delegate(object st)
-                {
-                    try { lock (wlock) s.WriteByte(0); } catch { }
-                }, null, 1000, 1000);
-
-                ulong lastSeq = 0;
                 while (true)
                 {
-                    byte[] hdr = ReadExact(s, 2);
-                    int len = (hdr[0] << 8) | hdr[1];
-                    if (len < 16 + 16 + 32 || len > 512 || (len - 48) % 16 != 0) throw new Exception("잘못된 프레임");
-                    byte[] body = ReadExact(s, len);
-
-                    byte[] tag = Mac(macKey, null, body, len - 32);
-                    int diff = 0;
-                    for (int i = 0; i < 32; i++) diff |= tag[i] ^ body[len - 32 + i];
-                    if (diff != 0) throw new Exception("인증 실패 (키가 다릅니다)");
-
-                    byte[] pt;
-                    using (Aes aes = Aes.Create())
-                    {
-                        aes.Mode = CipherMode.CBC;
-                        aes.Padding = PaddingMode.PKCS7;
-                        aes.Key = encKey;
-                        byte[] iv = new byte[16];
-                        Buffer.BlockCopy(body, 0, iv, 0, 16);
-                        aes.IV = iv;
-                        using (ICryptoTransform d = aes.CreateDecryptor())
-                            pt = d.TransformFinalBlock(body, 16, len - 48);
-                    }
-                    if (pt.Length < 9) throw new Exception("잘못된 메시지");
-                    ulong seq = 0;
-                    for (int i = 0; i < 8; i++) seq = (seq << 8) | pt[i];
-                    if (seq <= lastSeq) throw new Exception("순서 오류 (재전송 차단)");
-                    lastSeq = seq;
-
+                    byte[] m = sess.Receive();
                     if (!authed)
                     {
                         authed = true;
-                        Interlocked.Increment(ref connected);
+                        current = sess;
+                        Session live = sess;
+                        // 맥북 쪽이 연결 끊김을 빨리 알아채도록 1초마다 신호를 보낸다
+                        ping = new System.Threading.Timer(delegate(object st) { live.Send(Msg.Ping, new byte[0]); }, null, 0, 1000);
                         Log.Write("연결됨: " + peer);
                         Notify();
                     }
 
-                    switch (pt[8])
+                    switch (m[0])
                     {
-                        case 0: break; // ping
-                        case 1:
-                            if (pt.Length >= 12) Injector.Key((pt[9] << 8) | pt[10], pt[11] != 0);
+                        case Msg.Key:
+                            if (m.Length >= 4) Injector.Key((m[1] << 8) | m[2], m[3] != 0);
                             break;
-                        case 2:
-                            if (pt.Length >= 11) Injector.Tap((pt[9] << 8) | pt[10]);
+                        case Msg.Tap:
+                            if (m.Length >= 3) Injector.Tap((m[1] << 8) | m[2]);
                             break;
-                        case 3:
-                            Injector.ReleaseAll();
+                        case Msg.ReleaseAll:
+                            Injector.ReleaseKeys();
                             break;
-                        case 4:
-                            bool on = pt.Length >= 10 && pt[9] != 0;
-                            if (on != remote)
+                        case Msg.MacState:
+                            if (m.Length >= 2)
                             {
-                                remote = on;
-                                if (on) Interlocked.Increment(ref remoteMode); else Interlocked.Decrement(ref remoteMode);
-                                if (!on) Injector.ReleaseAll();
+                                int old = sess.MacState;
+                                sess.MacState = m[1];
+                                if ((old & 1) != 0 && (m[1] & 1) == 0) Injector.ReleaseKeys();
+                                if ((old & 2) != 0 && (m[1] & 2) == 0) Injector.ReleaseButtons();
                                 Notify();
+                            }
+                            break;
+                        case Msg.MouseMove:
+                            if (m.Length >= 5) Injector.MouseMove(S16(m, 1), S16(m, 3));
+                            break;
+                        case Msg.MouseButton:
+                            if (m.Length >= 3) Injector.MouseButton(m[1], m[2] != 0);
+                            break;
+                        case Msg.Scroll:
+                            if (m.Length >= 5) Injector.Scroll(S16(m, 1), S16(m, 3));
+                            break;
+                        case Msg.PcMouseRequest:
+                            if (m.Length >= 2)
+                            {
+                                Action<int> h = PcMouseRequested;
+                                if (h != null) h(m[1]);
                             }
                             break;
                     }
@@ -450,13 +667,296 @@ namespace KBShare
             }
             finally
             {
-                if (keepalive != null) keepalive.Dispose();
+                if (ping != null) ping.Dispose();
                 try { client.Close(); } catch { }
-                Injector.ReleaseAll(); // 키가 눌린 채로 남지 않게
-                if (remote) Interlocked.Decrement(ref remoteMode);
-                if (authed) Interlocked.Decrement(ref connected);
-                if (authed) Notify();
+                if (authed)
+                {
+                    // 키·버튼이 눌린 채로 남지 않게
+                    Injector.ReleaseKeys();
+                    Injector.ReleaseButtons();
+                    if (current == sess) current = null;
+                    Notify();
+                }
             }
+        }
+    }
+
+    // 이 PC 의 마우스를 가로채 맥북으로 보낸다
+    sealed class PcMouse
+    {
+        struct Ev { public byte Type; public int A, B; }
+
+        readonly Server server;
+        readonly Native.HookProc proc;
+        readonly Queue<Ev> queue = new Queue<Ev>();
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        IntPtr hook = IntPtr.Zero;
+        Native.POINT saved;
+        volatile bool active;
+        int pendDx, pendDy; // 아직 보내지 않은 이동량 (queue 잠금으로 보호)
+
+        public bool Active { get { return active; } }
+
+        public PcMouse(Server server)
+        {
+            this.server = server;
+            proc = Proc; // GC 가 수거하지 않도록 필드로 유지
+            Thread t = new Thread(SendLoop);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        // UI 스레드에서 호출해야 한다 (훅은 메시지 루프가 있는 스레드에 걸려야 함)
+        public bool Start()
+        {
+            if (active) return true;
+            if (!server.Connected) return false;
+            hook = Native.SetWindowsHookEx(14, proc, Native.GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero)
+            {
+                Log.Write("마우스 훅 설치 실패. 오류 " + Marshal.GetLastWin32Error());
+                return false;
+            }
+            // 화면 가장자리에서 이동량이 잘리지 않도록 커서를 주 모니터 가운데에 세워 둔다
+            Native.GetCursorPos(out saved);
+            Rectangle r = Screen.PrimaryScreen.Bounds;
+            Native.SetCursorPos(r.Left + r.Width / 2, r.Top + r.Height / 2);
+            lock (queue) { queue.Clear(); pendDx = 0; pendDy = 0; }
+            active = true;
+            server.Send(Msg.PcMouseState, new byte[] { 1 });
+            Log.Write("PC 마우스 -> 맥북 시작");
+            return true;
+        }
+
+        public void Stop()
+        {
+            if (!active) return;
+            active = false;
+            if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+            Native.SetCursorPos(saved.x, saved.y);
+            server.Send(Msg.PcMouseState, new byte[] { 0 });
+            Log.Write("PC 마우스 -> 맥북 종료");
+        }
+
+        void Enqueue(byte type, int a, int b)
+        {
+            lock (queue)
+            {
+                if (type == Msg.MouseMove) { pendDx += a; pendDy += b; }
+                else
+                {
+                    FlushMoveLocked();
+                    Ev e; e.Type = type; e.A = a; e.B = b;
+                    queue.Enqueue(e);
+                }
+            }
+            wake.Set();
+        }
+
+        void FlushMoveLocked()
+        {
+            if (pendDx == 0 && pendDy == 0) return;
+            Ev e; e.Type = Msg.MouseMove; e.A = pendDx; e.B = pendDy;
+            queue.Enqueue(e);
+            pendDx = 0; pendDy = 0;
+        }
+
+        IntPtr Proc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && active)
+            {
+                Native.MSLLHOOKSTRUCT m = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                if ((m.flags & 1) == 0) // 다른 프로그램이 넣은 입력(맥북에서 온 것 포함)은 건드리지 않는다
+                {
+                    int hi = (short)(m.mouseData >> 16);
+                    switch (wParam.ToInt32())
+                    {
+                        case 0x200:
+                            Native.POINT cur;
+                            Native.GetCursorPos(out cur);
+                            Enqueue(Msg.MouseMove, m.pt.x - cur.x, m.pt.y - cur.y);
+                            break;
+                        case 0x201: Enqueue(Msg.MouseButton, 0, 1); break;
+                        case 0x202: Enqueue(Msg.MouseButton, 0, 0); break;
+                        case 0x204: Enqueue(Msg.MouseButton, 1, 1); break;
+                        case 0x205: Enqueue(Msg.MouseButton, 1, 0); break;
+                        case 0x207: Enqueue(Msg.MouseButton, 2, 1); break;
+                        case 0x208: Enqueue(Msg.MouseButton, 2, 0); break;
+                        case 0x20B: Enqueue(Msg.MouseButton, hi == 2 ? 4 : 3, 1); break;
+                        case 0x20C: Enqueue(Msg.MouseButton, hi == 2 ? 4 : 3, 0); break;
+                        case 0x20A: Enqueue(Msg.Scroll, hi, 0); break;
+                        case 0x20E: Enqueue(Msg.Scroll, 0, hi); break;
+                    }
+                    return (IntPtr)1; // 이 PC 에서는 마우스가 움직이지 않게 삼킨다
+                }
+            }
+            return Native.CallNextHookEx(hook, code, wParam, lParam);
+        }
+
+        static int Clamp16(int v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+        void SendLoop()
+        {
+            List<Ev> batch = new List<Ev>();
+            while (true)
+            {
+                wake.WaitOne();
+                batch.Clear();
+                lock (queue)
+                {
+                    FlushMoveLocked();
+                    while (queue.Count > 0) batch.Add(queue.Dequeue());
+                }
+                if (!active) continue;
+                foreach (Ev e in batch)
+                {
+                    byte[] d;
+                    if (e.Type == Msg.MouseButton) d = new byte[] { (byte)e.A, (byte)e.B };
+                    else
+                    {
+                        int a = Clamp16(e.A), b = Clamp16(e.B);
+                        d = new byte[] { (byte)(a >> 8), (byte)a, (byte)(b >> 8), (byte)b };
+                    }
+                    server.Send(e.Type, d);
+                }
+            }
+        }
+    }
+
+    // 단축키(WM_HOTKEY)를 받는 보이지 않는 창
+    sealed class MessageWindow : Control
+    {
+        public event Action Hotkey;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0312)
+            {
+                Action h = Hotkey;
+                if (h != null) h();
+            }
+            base.WndProc(ref m);
+        }
+    }
+
+    sealed class SettingsForm : Form
+    {
+        readonly TrayApp app;
+        readonly Label status = new Label();
+        readonly TextBox hotkey = new TextBox();
+        readonly CheckBox auto = new CheckBox();
+        readonly Label copied = new Label();
+
+        public SettingsForm(TrayApp app)
+        {
+            this.app = app;
+            SuspendLayout();
+            Text = "KBShare 설정";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Malgun Gothic", 9F);
+
+            status.SetBounds(16, 14, 428, 22);
+            status.Font = new Font(Font, FontStyle.Bold);
+            Controls.Add(status);
+
+            GroupBox pair = new GroupBox();
+            pair.Text = "맥북 연결";
+            pair.SetBounds(16, 44, 428, 108);
+            Label pairHelp = new Label();
+            pairHelp.Text = "연결 코드를 복사해 맥북으로 보낸 뒤, 맥북 KBShare 설정에서\r\n'클립보드에서 연결 코드 붙여넣기'를 누르세요.\r\n코드에 암호화 키가 들어 있으니 다른 사람과 공유하지 마세요.";
+            pairHelp.SetBounds(12, 22, 404, 50);
+            Button copy = new Button();
+            copy.Text = "연결 코드 복사";
+            copy.SetBounds(12, 74, 130, 26);
+            copy.Click += delegate
+            {
+                Clipboard.SetText(app.Config.PairingCode());
+                copied.Text = "복사했습니다";
+            };
+            copied.SetBounds(152, 79, 200, 20);
+            pair.Controls.Add(pairHelp);
+            pair.Controls.Add(copy);
+            pair.Controls.Add(copied);
+            Controls.Add(pair);
+
+            GroupBox mouse = new GroupBox();
+            mouse.Text = "PC 마우스로 맥북 조작";
+            mouse.SetBounds(16, 160, 428, 104);
+            Label hkLabel = new Label();
+            hkLabel.Text = "전환 단축키";
+            hkLabel.SetBounds(12, 27, 80, 20);
+            hotkey.SetBounds(96, 24, 170, 23);
+            hotkey.ReadOnly = true;
+            hotkey.BackColor = SystemColors.Window;
+            hotkey.KeyDown += OnHotkeyKeyDown;
+            Button clear = new Button();
+            clear.Text = "지우기";
+            clear.SetBounds(276, 23, 70, 26);
+            clear.Click += delegate { app.SetPcMouseHotkey(0, 0); ShowHotkey(); };
+            Label hkHelp = new Label();
+            hkHelp.Text = "칸을 클릭하고 원하는 조합을 누르세요 (예: Ctrl+Alt+M).\r\n켜면 이 PC 의 마우스가 맥북을 조작하고, 다시 누르면 돌아옵니다.";
+            hkHelp.SetBounds(12, 56, 404, 40);
+            mouse.Controls.Add(hkLabel);
+            mouse.Controls.Add(hotkey);
+            mouse.Controls.Add(clear);
+            mouse.Controls.Add(hkHelp);
+            Controls.Add(mouse);
+
+            auto.Text = "Windows 시작 시 자동 실행";
+            auto.SetBounds(18, 274, 300, 22);
+            auto.Click += delegate { app.SetAutoStart(auto.Checked); };
+            Controls.Add(auto);
+
+            Label note = new Label();
+            note.Text = "키보드 전환과 트랙패드 공유, 그 단축키는 맥북 앱의 설정에서 바꿉니다.";
+            note.ForeColor = SystemColors.GrayText;
+            note.SetBounds(16, 302, 428, 20);
+            Controls.Add(note);
+
+            Button close = new Button();
+            close.Text = "닫기";
+            close.SetBounds(364, 330, 80, 28);
+            close.Click += delegate { Close(); };
+            Controls.Add(close);
+
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(460, 372);
+            ResumeLayout(false);
+            PerformLayout();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            copied.Text = "";
+            ShowHotkey();
+            auto.Checked = TrayApp.AutoStartEnabled();
+            status.Text = app.StatusText;
+        }
+
+        public void SetStatus(string text) { status.Text = text; }
+
+        void ShowHotkey()
+        {
+            hotkey.Text = TrayApp.HotkeyText(app.Config.PmHotkeyMods, app.Config.PmHotkeyVk);
+        }
+
+        void OnHotkeyKeyDown(object sender, KeyEventArgs e)
+        {
+            e.SuppressKeyPress = true;
+            e.Handled = true;
+            Keys k = e.KeyCode;
+            if (k == Keys.ControlKey || k == Keys.ShiftKey || k == Keys.Menu || k == Keys.LWin || k == Keys.RWin) return;
+            uint mods = (uint)((e.Alt ? 1 : 0) | (e.Control ? 2 : 0) | (e.Shift ? 4 : 0));
+            bool functionKey = k >= Keys.F1 && k <= Keys.F24;
+            if (mods == 0 && !functionKey) return; // 글자 키 하나만으로는 단축키를 만들지 않는다
+            if (!app.SetPcMouseHotkey(mods, (uint)k))
+                MessageBox.Show(this, "다른 프로그램이 이미 쓰는 단축키입니다. 다른 조합을 눌러 주세요.", "KBShare");
+            ShowHotkey();
         }
     }
 
@@ -465,57 +965,142 @@ namespace KBShare
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "KBShare";
 
-        [DllImport("user32.dll")]
-        static extern bool DestroyIcon(IntPtr h);
+        public readonly Config Config;
+        public string StatusText = "";
 
         readonly NotifyIcon tray = new NotifyIcon();
-        readonly Control ui = new Control();
+        readonly MessageWindow ui = new MessageWindow();
         readonly Server server;
-        readonly Config cfg;
+        readonly PcMouse pcMouse;
         readonly string dir;
         readonly MenuItem stateItem = new MenuItem("대기 중");
-        readonly MenuItem autoItem = new MenuItem("Windows 시작 시 자동 실행");
+        readonly MenuItem pmItem = new MenuItem("PC 마우스로 맥북 조작");
+        SettingsForm settings;
         IntPtr iconHandle = IntPtr.Zero;
+        bool hotkeyRegistered;
 
         public TrayApp(Config cfg, string dir)
         {
-            this.cfg = cfg;
+            Config = cfg;
             this.dir = dir;
-            IntPtr force = ui.Handle; // UI 스레드로 호출을 넘기기 위한 핸들 생성
+            IntPtr force = ui.Handle; // UI 스레드로 호출을 넘기고 단축키를 받기 위한 핸들 생성
 
             stateItem.Enabled = false;
-            autoItem.Click += delegate { ToggleAutoStart(); };
-            MenuItem export = new MenuItem("맥북용 설정 파일(config.json) 저장...");
-            export.Click += delegate { ExportMacConfig(); };
-            MenuItem open = new MenuItem("설정 폴더 열기");
-            open.Click += delegate { Process.Start(dir); };
+            pmItem.Click += delegate { SetPcMouse(2); };
+            MenuItem open = new MenuItem("설정...");
+            open.Click += delegate { ShowSettings(); };
+            MenuItem folder = new MenuItem("설정 폴더 열기");
+            folder.Click += delegate { Process.Start(dir); };
             MenuItem quit = new MenuItem("종료");
-            quit.Click += delegate { tray.Visible = false; Application.Exit(); };
-            tray.ContextMenu = new ContextMenu(new MenuItem[] { stateItem, new MenuItem("-"), export, autoItem, open, new MenuItem("-"), quit });
+            quit.Click += delegate { Quit(); };
+            tray.ContextMenu = new ContextMenu(new MenuItem[] { stateItem, new MenuItem("-"), pmItem, new MenuItem("-"), open, folder, new MenuItem("-"), quit });
+            tray.DoubleClick += delegate { ShowSettings(); };
             tray.Visible = true;
 
             server = new Server(cfg);
+            pcMouse = new PcMouse(server);
             server.StateChanged += delegate
             {
-                try { ui.BeginInvoke((MethodInvoker)Refresh); } catch { }
+                try { ui.BeginInvoke((MethodInvoker)OnServerState); } catch { }
             };
+            server.PcMouseRequested += delegate(int mode)
+            {
+                try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(mode); }); } catch { }
+            };
+            ui.Hotkey += delegate { SetPcMouse(2); };
+            RegisterHotkey();
             Refresh();
             server.Start();
+        }
+
+        void Quit()
+        {
+            pcMouse.Stop();
+            tray.Visible = false;
+            Application.Exit();
+        }
+
+        void ShowSettings()
+        {
+            if (settings == null || settings.IsDisposed) settings = new SettingsForm(this);
+            settings.Show();
+            settings.Activate();
+        }
+
+        void OnServerState()
+        {
+            if (!server.Connected && pcMouse.Active) pcMouse.Stop(); // 연결이 끊기면 마우스를 PC 로 되돌린다
+            Refresh();
+        }
+
+        // mode: 0 끄기, 1 켜기, 2 전환
+        void SetPcMouse(int mode)
+        {
+            bool want = mode == 2 ? !pcMouse.Active : mode == 1;
+            if (want)
+            {
+                if (!pcMouse.Start()) System.Media.SystemSounds.Beep.Play();
+            }
+            else pcMouse.Stop();
+            Refresh();
+        }
+
+        public bool SetPcMouseHotkey(uint mods, uint vk)
+        {
+            uint oldMods = Config.PmHotkeyMods, oldVk = Config.PmHotkeyVk;
+            Config.PmHotkeyMods = mods;
+            Config.PmHotkeyVk = vk;
+            if (!RegisterHotkey())
+            {
+                Config.PmHotkeyMods = oldMods;
+                Config.PmHotkeyVk = oldVk;
+                RegisterHotkey();
+                return false;
+            }
+            try { Config.Save(); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+            return true;
+        }
+
+        bool RegisterHotkey()
+        {
+            if (hotkeyRegistered) { Native.UnregisterHotKey(ui.Handle, 1); hotkeyRegistered = false; }
+            if (Config.PmHotkeyVk == 0) return true;
+            hotkeyRegistered = Native.RegisterHotKey(ui.Handle, 1, Config.PmHotkeyMods | 0x4000, Config.PmHotkeyVk);
+            if (!hotkeyRegistered) Log.Write("단축키 등록 실패: " + HotkeyText(Config.PmHotkeyMods, Config.PmHotkeyVk));
+            return hotkeyRegistered;
+        }
+
+        public static string HotkeyText(uint mods, uint vk)
+        {
+            if (vk == 0) return "(없음)";
+            string s = "";
+            if ((mods & 2) != 0) s += "Ctrl+";
+            if ((mods & 1) != 0) s += "Alt+";
+            if ((mods & 4) != 0) s += "Shift+";
+            if ((mods & 8) != 0) s += "Win+";
+            return s + ((Keys)vk).ToString();
         }
 
         void Refresh()
         {
             string text;
             Color color;
+            int mac = server.MacState;
             if (server.Error != null) { text = server.Error; color = Color.FromArgb(200, 60, 60); }
-            else if (server.RemoteMode) { text = "맥북 키보드 사용 중"; color = Color.FromArgb(40, 170, 80); }
-            else if (server.Connected) { text = "맥북 연결됨 (맥북에서 전환 가능)"; color = Color.FromArgb(50, 120, 220); }
-            else { text = "맥북 연결 대기 중 (포트 " + cfg.Port + ")"; color = Color.FromArgb(130, 130, 130); }
+            else if (pcMouse.Active) { text = "PC 마우스로 맥북 조작 중"; color = Color.FromArgb(230, 140, 30); }
+            else if (mac == 3) { text = "맥북 키보드·트랙패드 사용 중"; color = Color.FromArgb(40, 170, 80); }
+            else if (mac == 1) { text = "맥북 키보드 사용 중"; color = Color.FromArgb(40, 170, 80); }
+            else if (mac == 2) { text = "맥북 트랙패드 사용 중"; color = Color.FromArgb(40, 170, 80); }
+            else if (server.Connected) { text = "맥북 연결됨 (" + server.Peer + ")"; color = Color.FromArgb(50, 120, 220); }
+            else { text = "맥북 연결 대기 중 (포트 " + Config.Port + ")"; color = Color.FromArgb(130, 130, 130); }
 
+            StatusText = text;
             stateItem.Text = text;
+            pmItem.Checked = pcMouse.Active;
+            pmItem.Text = "PC 마우스로 맥북 조작" + (Config.PmHotkeyVk != 0 ? "\t" + HotkeyText(Config.PmHotkeyMods, Config.PmHotkeyVk) : "");
             string tip = "KBShare - " + text;
             tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
-            autoItem.Checked = AutoStartEnabled();
+            if (settings != null && !settings.IsDisposed) settings.SetStatus(text);
 
             using (Bitmap bmp = new Bitmap(32, 32))
             {
@@ -544,58 +1129,24 @@ namespace KBShare
                 }
                 IntPtr h = bmp.GetHicon();
                 tray.Icon = Icon.FromHandle(h);
-                if (iconHandle != IntPtr.Zero) DestroyIcon(iconHandle);
+                if (iconHandle != IntPtr.Zero) Native.DestroyIcon(iconHandle);
                 iconHandle = h;
             }
         }
 
-        // 맥북 앱이 이 PC 를 찾아 접속하는 데 필요한 주소·포트·암호화 키를 파일로 내보낸다
-        void ExportMacConfig()
-        {
-            List<string> hosts = new List<string>();
-            hosts.Add(Environment.MachineName + ".local");
-            try
-            {
-                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                    IPInterfaceProperties props = ni.GetIPProperties();
-                    if (props.GatewayAddresses.Count == 0) continue; // 가상 어댑터 제외
-                    foreach (UnicastIPAddressInformation a in props.UnicastAddresses)
-                        if (a.Address.AddressFamily == AddressFamily.InterNetwork) hosts.Add(a.Address.ToString());
-                }
-            }
-            catch { }
-
-            using (SaveFileDialog d = new SaveFileDialog())
-            {
-                d.Title = "맥북용 설정 파일 저장 (암호화 키가 들어 있으니 공유하지 마세요)";
-                d.FileName = "config.json";
-                d.Filter = "JSON (*.json)|*.json";
-                if (d.ShowDialog() != DialogResult.OK) return;
-                StringBuilder sb = new StringBuilder();
-                sb.Append("{\n  \"hosts\": [");
-                for (int i = 0; i < hosts.Count; i++) sb.Append((i > 0 ? ", " : "") + "\"" + hosts[i] + "\"");
-                sb.Append("],\n  \"port\": " + cfg.Port + ",\n  \"key\": \"" + Config.Hex(cfg.Key) + "\"\n}\n");
-                File.WriteAllText(d.FileName, sb.ToString(), new UTF8Encoding(false));
-            }
-        }
-
-        static bool AutoStartEnabled()
+        public static bool AutoStartEnabled()
         {
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
                 return k != null && k.GetValue(RunName) != null;
         }
 
-        void ToggleAutoStart()
+        public void SetAutoStart(bool on)
         {
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
-                if (k.GetValue(RunName) != null) k.DeleteValue(RunName);
-                else k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                if (on) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                else if (k.GetValue(RunName) != null) k.DeleteValue(RunName);
             }
-            Refresh();
         }
     }
 
@@ -608,7 +1159,16 @@ namespace KBShare
             using (Mutex m = new Mutex(true, "KBShare.SingleInstance", out first))
             {
                 if (!first) return;
-                string dir = Path.GetDirectoryName(Application.ExecutablePath);
+                Native.SetProcessDPIAware(); // 마우스 좌표를 실제 픽셀 기준으로 받기 위해
+
+                // 실행 파일 옆에 config.json 이 있으면 그 폴더를 쓰고(휴대용), 없으면 사용자 폴더를 쓴다
+                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                string dir = exeDir;
+                if (!File.Exists(Path.Combine(exeDir, "config.json")))
+                {
+                    dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KBShare");
+                    Directory.CreateDirectory(dir);
+                }
                 Log.PathName = Path.Combine(dir, "kbshare.log");
                 try
                 {

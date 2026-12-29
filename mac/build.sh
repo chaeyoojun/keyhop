@@ -1,19 +1,29 @@
 #!/bin/sh
-# 맥북에서 실행: sh build.sh
+# 맥북에서 실행:  sh build.sh            (빌드 후 바로 실행)
+#                 sh build.sh release    (배포용 KBShare.dmg 생성)
 set -e
 cd "$(dirname "$0")"
-APP=KBShare.app
-if [ ! -f config.json ]; then
-  echo "config.json 이 없습니다."
-  echo "Windows 트레이 아이콘 우클릭 > '맥북용 설정 파일(config.json) 저장...' 으로 만든 파일을 이 폴더에 넣어 주세요."
-  exit 1
-fi
+VERSION="${KBSHARE_VERSION:-0.0.0}"
+APP=dist/KBShare.app
+
 pkill -x KBShare 2>/dev/null || true
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -o "$APP/Contents/MacOS/KBShare" main.swift
-cp Info.plist "$APP/Contents/Info.plist"
-cp config.json "$APP/Contents/Resources/config.json"
+rm -rf dist build
+mkdir -p "$APP/Contents/MacOS" build
+
+# Apple Silicon 과 Intel 맥 모두에서 돌아가는 유니버설 실행 파일
+swiftc -O -target arm64-apple-macos12.0 -o build/KBShare-arm64 main.swift
+swiftc -O -target x86_64-apple-macos12.0 -o build/KBShare-x86_64 main.swift
+lipo -create -output "$APP/Contents/MacOS/KBShare" build/KBShare-arm64 build/KBShare-x86_64
+
+sed "s/__VERSION__/$VERSION/g" Info.plist > "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
-echo "빌드 완료: $(pwd)/$APP"
-open "$APP"
+
+if [ "$1" = "release" ]; then
+  ln -s /Applications dist/Applications
+  hdiutil create -volname KBShare -srcfolder dist -ov -format UDZO build/KBShare.dmg
+  mv build/KBShare.dmg dist/KBShare.dmg
+  echo "배포 파일: $(pwd)/dist/KBShare.dmg"
+else
+  echo "빌드 완료: $(pwd)/$APP"
+  open "$APP"
+fi

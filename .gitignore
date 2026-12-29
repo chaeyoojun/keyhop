@@ -5,3 +5,5 @@ config.json
 *.zip
 KBShare.app/
 .DS_Store
+dist/
+build/

@@ -1,44 +1,12 @@
-// KBShare (맥북 송신기): 전환하면 맥북 키 입력을 가로채 데스크탑으로 보낸다.
+// KBShare (맥북): Windows PC 와 키보드·마우스를 주고받는 메뉴 막대 앱.
+//  - 맥북 키보드 / 트랙패드 입력을 PC 로 보낸다.
+//  - PC 마우스 입력을 받아 맥북 포인터를 움직인다.
 // 빌드: sh build.sh   (Xcode Command Line Tools 필요: xcode-select --install)
-// 전환: 오른쪽 Command 를 빠르게 두 번, 또는 메뉴 막대 아이콘 메뉴
 import Cocoa
 import Network
 import CryptoKit
 import CommonCrypto
-
-// MARK: - 설정
-
-struct Config {
-    var hosts: [String]
-    var port: UInt16
-    var key: Data
-}
-
-func dataFromHex(_ s: String) -> Data? {
-    let chars = Array(s.trimmingCharacters(in: .whitespacesAndNewlines))
-    guard chars.count % 2 == 0 else { return nil }
-    var out = Data()
-    var i = 0
-    while i < chars.count {
-        guard let b = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
-        out.append(b)
-        i += 2
-    }
-    return out
-}
-
-func loadConfig() -> Config? {
-    guard let url = Bundle.main.url(forResource: "config", withExtension: "json"),
-          let data = try? Data(contentsOf: url),
-          let parsed = try? JSONSerialization.jsonObject(with: data),
-          let obj = parsed as? [String: Any],
-          let hosts = obj["hosts"] as? [String], !hosts.isEmpty,
-          let port = obj["port"] as? Int, port > 0, port < 65536,
-          let keyHex = obj["key"] as? String,
-          let key = dataFromHex(keyHex), key.count == 32
-    else { return nil }
-    return Config(hosts: hosts, port: UInt16(port), key: key)
-}
+import ServiceManagement
 
 // MARK: - 진단 로그 (~/Library/Logs/KBShare.log). 글자 키는 기록하지 않는다.
 
@@ -61,55 +29,267 @@ func logLine(_ msg: String) {
     }
 }
 
+// MARK: - 상수
+
+enum Msg {
+    static let ping: UInt8 = 0
+    static let key: UInt8 = 1
+    static let tap: UInt8 = 2
+    static let releaseAll: UInt8 = 3
+    static let macState: UInt8 = 4
+    static let mouseMove: UInt8 = 5
+    static let mouseButton: UInt8 = 6
+    static let scroll: UInt8 = 7
+    static let pcMouseRequest: UInt8 = 8
+    static let pcMouseState: UInt8 = 9
+}
+
+let flagShift: UInt64 = 0x20000
+let flagCtrl: UInt64 = 0x40000
+let flagOpt: UInt64 = 0x80000
+let flagCmd: UInt64 = 0x100000
+let allModFlags: UInt64 = flagShift | flagCtrl | flagOpt | flagCmd
+
+/// 수정 키 키코드 -> 좌우 공통 플래그 비트
+let modifierFlag: [UInt16: UInt64] = [
+    56: flagShift, 60: flagShift,
+    59: flagCtrl, 62: flagCtrl,
+    58: flagOpt, 61: flagOpt,
+    55: flagCmd, 54: flagCmd,
+]
+let modifierNames: [UInt16: String] = [
+    54: "오른쪽 ⌘", 55: "왼쪽 ⌘", 56: "왼쪽 ⇧", 60: "오른쪽 ⇧",
+    58: "왼쪽 ⌥", 61: "오른쪽 ⌥", 59: "왼쪽 ⌃", 62: "오른쪽 ⌃",
+]
+let keyNames: [UInt16: String] = [
+    0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V", 11: "B",
+    12: "Q", 13: "W", 14: "E", 15: "R", 16: "Y", 17: "T", 18: "1", 19: "2", 20: "3", 21: "4",
+    22: "6", 23: "5", 24: "=", 25: "9", 26: "7", 27: "-", 28: "8", 29: "0", 30: "]", 31: "O",
+    32: "U", 33: "[", 34: "I", 35: "P", 36: "Return", 37: "L", 38: "J", 39: "'", 40: "K",
+    41: ";", 42: "\\", 43: ",", 44: "/", 45: "N", 46: "M", 47: ".", 48: "Tab", 49: "Space",
+    50: "`", 51: "Delete", 53: "Esc", 122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5",
+    97: "F6", 98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12",
+    123: "←", 124: "→", 125: "↓", 126: "↑",
+]
+let keyCapsLock: UInt16 = 57
+let keyEscape: UInt16 = 53
+
+/// 이 앱이 직접 만든 마우스 이벤트 표시 (다시 가로채지 않기 위해)
+let injectedMark: Int64 = 0x4B425348
+
+// MARK: - 설정
+
+struct Hotkey: Equatable {
+    var kind: String = "none"   // none | double(수정 키 두 번) | combo(조합)
+    var keyCode: UInt16 = 0
+    var mods: UInt64 = 0
+
+    func toDict() -> [String: Any] {
+        return ["kind": kind, "keyCode": Int(keyCode), "mods": Int(mods)]
+    }
+
+    static func from(_ any: Any?) -> Hotkey? {
+        guard let d = any as? [String: Any],
+              let kind = d["kind"] as? String,
+              let code = d["keyCode"] as? Int,
+              let mods = d["mods"] as? Int else { return nil }
+        return Hotkey(kind: kind, keyCode: UInt16(truncatingIfNeeded: code), mods: UInt64(truncatingIfNeeded: mods))
+    }
+
+    var text: String {
+        switch kind {
+        case "double":
+            return (modifierNames[keyCode] ?? "키 \(keyCode)") + " 두 번"
+        case "combo":
+            var s = ""
+            if mods & flagCtrl != 0 { s += "⌃" }
+            if mods & flagOpt != 0 { s += "⌥" }
+            if mods & flagShift != 0 { s += "⇧" }
+            if mods & flagCmd != 0 { s += "⌘" }
+            return s + (keyNames[keyCode] ?? "키 \(keyCode)")
+        default:
+            return "(없음)"
+        }
+    }
+}
+
+enum Action: Int, CaseIterable {
+    case keyboard = 0   // 맥북 키보드 -> PC
+    case pointer = 1    // 맥북 트랙패드 -> PC
+    case pcMouse = 2    // PC 마우스 -> 맥북
+
+    var title: String {
+        switch self {
+        case .keyboard: return "키보드 → PC"
+        case .pointer: return "트랙패드 → PC"
+        case .pcMouse: return "PC 마우스 → 맥북"
+        }
+    }
+}
+
+func dataFromHex(_ s: String) -> [UInt8]? {
+    let chars = Array(s.trimmingCharacters(in: .whitespacesAndNewlines))
+    guard chars.count % 2 == 0 else { return nil }
+    var out = [UInt8]()
+    var i = 0
+    while i < chars.count {
+        guard let b = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
+        out.append(b)
+        i += 2
+    }
+    return out
+}
+
+func hexFromData(_ d: [UInt8]) -> String {
+    return d.map { String(format: "%02x", $0) }.joined()
+}
+
+final class Settings {
+    var hosts: [String] = []
+    var port: Int = 24900
+    var key: [UInt8] = []
+    var hotkeys: [Hotkey] = [
+        Hotkey(kind: "double", keyCode: 54, mods: 0),                                // 오른쪽 ⌘ 두 번
+        Hotkey(kind: "combo", keyCode: 46, mods: flagCtrl | flagOpt | flagCmd),      // ⌃⌥⌘M
+        Hotkey(kind: "combo", keyCode: 35, mods: flagCtrl | flagOpt | flagCmd),      // ⌃⌥⌘P
+    ]
+    var linkPointer = false     // 키보드 전환 시 트랙패드도 함께
+    var pointerSpeed = 1.0
+
+    var isPaired: Bool { return !hosts.isEmpty && key.count == 32 }
+
+    private var fileURL: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/KBShare")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("settings.json")
+    }
+
+    func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let parsed = try? JSONSerialization.jsonObject(with: data),
+              let o = parsed as? [String: Any] else { return }
+        if let h = o["hosts"] as? [String] { hosts = h }
+        if let p = o["port"] as? Int, p > 0, p < 65536 { port = p }
+        if let k = o["key"] as? String, let bytes = dataFromHex(k) { key = bytes }
+        if let list = o["hotkeys"] as? [Any] {
+            for (i, item) in list.enumerated() where i < hotkeys.count {
+                if let h = Hotkey.from(item) { hotkeys[i] = h }
+            }
+        }
+        if let b = o["linkPointer"] as? Bool { linkPointer = b }
+        if let s = o["pointerSpeed"] as? Double, s > 0.1, s < 10 { pointerSpeed = s }
+    }
+
+    func save() {
+        let o: [String: Any] = [
+            "hosts": hosts,
+            "port": port,
+            "key": hexFromData(key),
+            "hotkeys": hotkeys.map { $0.toDict() },
+            "linkPointer": linkPointer,
+            "pointerSpeed": pointerSpeed,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
+        let url = fileURL
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// PC 트레이 설정 창에서 복사한 연결 코드를 적용한다.
+    func applyPairingCode(_ raw: String) -> Bool {
+        let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard code.hasPrefix("KBS1-") else { return false }
+        var b64 = String(code.dropFirst(5))
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let parsed = try? JSONSerialization.jsonObject(with: data),
+              let o = parsed as? [String: Any],
+              let h = o["h"] as? [String], !h.isEmpty,
+              let p = o["p"] as? Int, p > 0, p < 65536,
+              let k = o["k"] as? String,
+              let bytes = dataFromHex(k), bytes.count == 32 else { return false }
+        hosts = h
+        port = p
+        key = bytes
+        save()
+        return true
+    }
+}
+
 // MARK: - 암호화 (AES-256-CBC + HMAC-SHA256)
 
-func randomBytes(_ n: Int) -> Data {
+func randomBytes(_ n: Int) -> [UInt8] {
     var g = SystemRandomNumberGenerator()
-    var d = Data(capacity: n)
-    for _ in 0..<n { d.append(UInt8.random(in: 0...255, using: &g)) }
-    return d
+    return (0..<n).map { _ in UInt8.random(in: 0...255, using: &g) }
 }
 
-func hmacSHA256(_ key: Data, _ msg: Data) -> Data {
+func hmacSHA256(_ key: [UInt8], _ msg: [UInt8]) -> [UInt8] {
     let code = HMAC<SHA256>.authenticationCode(for: msg, using: SymmetricKey(data: key))
-    return Data(code)
+    return Array(code)
 }
 
-func aesCBCEncrypt(key: Data, iv: Data, plaintext: Data) -> Data? {
-    let capacity = plaintext.count + kCCBlockSizeAES128
+func aesCBC(encrypt: Bool, key: [UInt8], iv: [UInt8], input: [UInt8]) -> [UInt8]? {
+    let capacity = input.count + kCCBlockSizeAES128
     var out = [UInt8](repeating: 0, count: capacity)
     var outLen = 0
-    let keyBytes = [UInt8](key)
-    let ivBytes = [UInt8](iv)
-    let ptBytes = [UInt8](plaintext)
-    let status = CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES),
+    let status = CCCrypt(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
                          CCOptions(kCCOptionPKCS7Padding),
-                         keyBytes, keyBytes.count, ivBytes,
-                         ptBytes, ptBytes.count,
+                         key, key.count, iv,
+                         input, input.count,
                          &out, capacity, &outLen)
     guard status == CCCryptorStatus(kCCSuccess) else { return nil }
-    return Data(out[0..<outLen])
+    return Array(out[0..<outLen])
 }
 
-// MARK: - 데스크탑과의 연결
+func be16(_ v: Int) -> [UInt8] {
+    let c = UInt16(bitPattern: Int16(clamping: v))
+    return [UInt8(c >> 8), UInt8(c & 0xff)]
+}
+
+func s16(_ d: [UInt8], _ offset: Int) -> Int {
+    let u = (UInt16(d[offset]) << 8) | UInt16(d[offset + 1])
+    return Int(Int16(bitPattern: u))
+}
+
+// MARK: - PC 와의 연결
+// 프레임: 길이(2) + IV(16) + AES-256-CBC(순번(8)+종류(1)+데이터) + HMAC-SHA256(32)
 
 final class Link {
-    private let cfg: Config
     private let queue = DispatchQueue(label: "kbshare.net")
+    private var hosts: [String] = []
+    private var port: UInt16 = 0
+    private var key: [UInt8] = []
     private var conn: NWConnection?
     private var connStarted = Date()
     private var hostIndex = 0
-    private var encKey = Data()
-    private var macKey = Data()
-    private var seq: UInt64 = 0
+    private var txEnc: [UInt8] = []
+    private var txMac: [UInt8] = []
+    private var rxEnc: [UInt8] = []
+    private var rxMac: [UInt8] = []
+    private var txSeq: UInt64 = 0
+    private var rxSeq: UInt64 = 0
+    private var rxBuf: [UInt8] = []
     private var ready = false
     private var lastRx = Date()
     private var timer: DispatchSourceTimer?
 
     /// 연결 상태가 바뀌면 메인 스레드에서 호출된다.
     var onState: ((Bool) -> Void)?
+    /// PC 가 보낸 메시지 (종류, 데이터). 메인 스레드에서 호출된다.
+    var onMessage: ((UInt8, [UInt8]) -> Void)?
 
-    init(cfg: Config) { self.cfg = cfg }
+    func configure(hosts: [String], port: Int, key: [UInt8]) {
+        queue.async {
+            self.hosts = hosts
+            self.port = UInt16(truncatingIfNeeded: port)
+            self.key = key
+            self.hostIndex = 0
+            self.drop()
+        }
+    }
 
     func start() {
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -119,10 +299,14 @@ final class Link {
         timer = t
     }
 
+    func send(_ type: UInt8, _ data: [UInt8]) {
+        queue.async { self.sendFrame(type: type, data: data) }
+    }
+
     private func tick() {
         if ready {
-            // 데스크탑이 1초마다 보내는 신호가 3초 넘게 없으면 끊긴 것으로 본다
-            if Date().timeIntervalSince(lastRx) > 3 { drop() } else { sendFrame(type: 0, data: Data()) }
+            // PC 가 1초마다 보내는 신호가 3초 넘게 없으면 끊긴 것으로 본다
+            if Date().timeIntervalSince(lastRx) > 3 { drop() } else { sendFrame(type: Msg.ping, data: []) }
         } else if conn == nil {
             connect()
         } else if Date().timeIntervalSince(connStarted) > 4 {
@@ -131,14 +315,14 @@ final class Link {
     }
 
     private func connect() {
-        let host = cfg.hosts[hostIndex % cfg.hosts.count]
+        guard !hosts.isEmpty, key.count == 32, let p = NWEndpoint.Port(rawValue: port) else { return }
+        let host = hosts[hostIndex % hosts.count]
         hostIndex += 1
-        guard let port = NWEndpoint.Port(rawValue: cfg.port) else { return }
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 3
         let params = NWParameters(tls: nil, tcp: tcp)
-        let c = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        let c = NWConnection(host: NWEndpoint.Host(host), port: p, using: params)
         conn = c
         connStarted = Date()
         c.stateUpdateHandler = { [weak self, weak c] state in
@@ -157,42 +341,75 @@ final class Link {
 
     private func handshake(_ c: NWConnection) {
         let clientNonce = randomBytes(16)
-        var hello = Data("KBS1".utf8)
-        hello.append(clientNonce)
-        c.send(content: hello, completion: .contentProcessed { _ in })
+        let hello = Array("KBS2".utf8) + clientNonce
+        c.send(content: Data(hello), completion: .contentProcessed { _ in })
         c.receive(minimumIncompleteLength: 16, maximumLength: 16) { [weak self, weak c] data, _, _, error in
             guard let self = self, let c = c, self.conn === c else { return }
             guard let received = data, received.count == 16, error == nil else { self.drop(); return }
-            var nonces = Data()
-            nonces.append(clientNonce)
-            nonces.append(received)
-            var encLabel = Data("enc".utf8)
-            encLabel.append(nonces)
-            var macLabel = Data("mac".utf8)
-            macLabel.append(nonces)
-            self.encKey = hmacSHA256(self.cfg.key, encLabel)
-            self.macKey = hmacSHA256(self.cfg.key, macLabel)
-            self.seq = 0
+            let nonces = clientNonce + [UInt8](received)
+            self.txEnc = hmacSHA256(self.key, Array("c2s-enc".utf8) + nonces)
+            self.txMac = hmacSHA256(self.key, Array("c2s-mac".utf8) + nonces)
+            self.rxEnc = hmacSHA256(self.key, Array("s2c-enc".utf8) + nonces)
+            self.rxMac = hmacSHA256(self.key, Array("s2c-mac".utf8) + nonces)
+            self.txSeq = 0
+            self.rxSeq = 0
+            self.rxBuf = []
             self.ready = true
             self.lastRx = Date()
-            self.sendFrame(type: 0, data: Data())
+            self.sendFrame(type: Msg.ping, data: [])
             self.readLoop(c)
             DispatchQueue.main.async { self.onState?(true) }
         }
     }
 
     private func readLoop(_ c: NWConnection) {
-        c.receive(minimumIncompleteLength: 1, maximumLength: 256) { [weak self, weak c] data, _, isComplete, error in
+        c.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak c] data, _, isComplete, error in
             guard let self = self, let c = c, self.conn === c else { return }
-            if let d = data, !d.isEmpty { self.lastRx = Date() }
+            if let d = data, !d.isEmpty {
+                self.rxBuf.append(contentsOf: d)
+                if !self.parse() { self.drop(); return }
+            }
             if isComplete || error != nil { self.drop(); return }
             self.readLoop(c)
         }
     }
 
+    /// 받은 바이트에서 프레임을 꺼내 검증한다. 잘못된 프레임이면 false.
+    private func parse() -> Bool {
+        while rxBuf.count >= 2 {
+            let len = (Int(rxBuf[0]) << 8) | Int(rxBuf[1])
+            guard len >= 64, len <= 512, (len - 48) % 16 == 0 else { return false }
+            guard rxBuf.count >= 2 + len else { break }
+            let body = Array(rxBuf[2..<(2 + len)])
+            rxBuf.removeFirst(2 + len)
+
+            let expected = hmacSHA256(rxMac, Array(body[0..<(len - 32)]))
+            var diff: UInt8 = 0
+            for i in 0..<32 { diff |= expected[i] ^ body[len - 32 + i] }
+            guard diff == 0 else { return false }
+
+            guard let plain = aesCBC(encrypt: false, key: rxEnc, iv: Array(body[0..<16]),
+                                     input: Array(body[16..<(len - 32)])),
+                  plain.count >= 9 else { return false }
+            var seq: UInt64 = 0
+            for i in 0..<8 { seq = (seq << 8) | UInt64(plain[i]) }
+            guard seq > rxSeq else { return false }
+            rxSeq = seq
+            lastRx = Date()
+
+            let type = plain[8]
+            if type != Msg.ping {
+                let payload = Array(plain[9...])
+                DispatchQueue.main.async { self.onMessage?(type, payload) }
+            }
+        }
+        return true
+    }
+
     private func drop() {
         let wasReady = ready
         ready = false
+        rxBuf = []
         if let c = conn {
             conn = nil
             c.cancel()
@@ -200,86 +417,350 @@ final class Link {
         if wasReady { DispatchQueue.main.async { self.onState?(false) } }
     }
 
-    private func sendFrame(type: UInt8, data: Data) {
+    private func sendFrame(type: UInt8, data: [UInt8]) {
         guard ready, let c = conn else { return }
-        seq += 1
-        var plain = Data()
+        txSeq += 1
+        var plain = [UInt8]()
         for shift in stride(from: 56, through: 0, by: -8) {
-            plain.append(UInt8((seq >> UInt64(shift)) & 0xff))
+            plain.append(UInt8((txSeq >> UInt64(shift)) & 0xff))
         }
         plain.append(type)
-        plain.append(data)
+        plain.append(contentsOf: data)
         let iv = randomBytes(16)
-        guard let cipher = aesCBCEncrypt(key: encKey, iv: iv, plaintext: plain) else { return }
-        var body = Data()
-        body.append(iv)
-        body.append(cipher)
-        let tag = hmacSHA256(macKey, body)
-        body.append(tag)
-        var frame = Data([UInt8(body.count >> 8), UInt8(body.count & 0xff)])
-        frame.append(body)
-        c.send(content: frame, completion: .contentProcessed { [weak self, weak c] error in
+        guard let cipher = aesCBC(encrypt: true, key: txEnc, iv: iv, input: plain) else { return }
+        var body = iv + cipher
+        let tag = hmacSHA256(txMac, body)
+        body.append(contentsOf: tag)
+        let frame = [UInt8(body.count >> 8), UInt8(body.count & 0xff)] + body
+        c.send(content: Data(frame), completion: .contentProcessed { [weak self, weak c] error in
             guard let self = self, let c = c, self.conn === c else { return }
             if error != nil { self.drop() }
         })
     }
+}
 
-    func sendKey(_ code: UInt16, down: Bool) {
-        queue.async { self.sendFrame(type: 1, data: Data([UInt8(code >> 8), UInt8(code & 0xff), down ? 1 : 0])) }
+// MARK: - PC 마우스 입력을 맥북 포인터에 넣기
+
+final class PointerInjector {
+    private let source = CGEventSource(stateID: .hidSystemState)
+    private var pos = CGPoint.zero
+    private var buttons = Set<Int>()
+    private var clickCount = 1
+    private var lastClickAt: TimeInterval = 0
+    private var lastClickButton = -1
+    private var lastClickPos = CGPoint.zero
+    private var scrollAccY = 0.0
+    private var scrollAccX = 0.0
+
+    init() {
+        source?.userData = injectedMark
     }
 
-    func sendTap(_ code: UInt16) {
-        queue.async { self.sendFrame(type: 2, data: Data([UInt8(code >> 8), UInt8(code & 0xff)])) }
+    func begin() {
+        pos = CGEvent(source: nil)?.location ?? .zero
+        scrollAccY = 0
+        scrollAccX = 0
     }
 
-    func sendReleaseAll() {
-        queue.async { self.sendFrame(type: 3, data: Data()) }
+    private func displayBounds() -> CGRect {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        var rect = CGRect.null
+        for id in ids.prefix(Int(count)) { rect = rect.union(CGDisplayBounds(id)) }
+        return rect
     }
 
-    func sendMode(_ on: Bool) {
-        queue.async { self.sendFrame(type: 4, data: Data([on ? 1 : 0])) }
+    private func post(_ type: CGEventType, button: Int, dx: Int = 0, dy: Int = 0, click: Bool = false) {
+        let cgButton: CGMouseButton = button == 0 ? .left : (button == 1 ? .right : .center)
+        guard let e = CGEvent(mouseEventSource: source, mouseType: type,
+                              mouseCursorPosition: pos, mouseButton: cgButton) else { return }
+        e.setIntegerValueField(.eventSourceUserData, value: injectedMark)
+        if button > 2 { e.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button)) }
+        if click { e.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount)) }
+        if dx != 0 || dy != 0 {
+            e.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
+            e.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
+        }
+        e.post(tap: .cghidEventTap)
+    }
+
+    func move(dx: Int, dy: Int) {
+        let b = displayBounds()
+        pos.x = min(max(pos.x + CGFloat(dx), b.minX), b.maxX - 1)
+        pos.y = min(max(pos.y + CGFloat(dy), b.minY), b.maxY - 1)
+        if buttons.contains(0) {
+            post(.leftMouseDragged, button: 0, dx: dx, dy: dy, click: true)
+        } else if buttons.contains(1) {
+            post(.rightMouseDragged, button: 1, dx: dx, dy: dy, click: true)
+        } else if let other = buttons.first {
+            post(.otherMouseDragged, button: other, dx: dx, dy: dy, click: true)
+        } else {
+            post(.mouseMoved, button: 0, dx: dx, dy: dy)
+        }
+    }
+
+    func button(_ b: Int, down: Bool) {
+        guard b >= 0, b <= 4 else { return }
+        if down {
+            let now = ProcessInfo.processInfo.systemUptime
+            let near = abs(pos.x - lastClickPos.x) < 5 && abs(pos.y - lastClickPos.y) < 5
+            if b == lastClickButton && near && now - lastClickAt < NSEvent.doubleClickInterval {
+                clickCount += 1
+            } else {
+                clickCount = 1
+            }
+            lastClickAt = now
+            lastClickButton = b
+            lastClickPos = pos
+            buttons.insert(b)
+        } else {
+            guard buttons.remove(b) != nil else { return }
+        }
+        let type: CGEventType
+        switch b {
+        case 0: type = down ? .leftMouseDown : .leftMouseUp
+        case 1: type = down ? .rightMouseDown : .rightMouseUp
+        default: type = down ? .otherMouseDown : .otherMouseUp
+        }
+        post(type, button: b, click: true)
+    }
+
+    /// dy, dx 는 Windows 휠 단위 (한 칸 = 120)
+    func scroll(dy: Int, dx: Int) {
+        scrollAccY += Double(dy) / 120.0 * 48.0
+        scrollAccX += -Double(dx) / 120.0 * 48.0   // 가로 방향은 부호가 반대
+        let py = Int(scrollAccY.rounded(.towardZero))
+        let px = Int(scrollAccX.rounded(.towardZero))
+        scrollAccY -= Double(py)
+        scrollAccX -= Double(px)
+        guard py != 0 || px != 0 else { return }
+        guard let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                              wheel1: Int32(py), wheel2: Int32(px), wheel3: 0) else { return }
+        e.setIntegerValueField(.eventSourceUserData, value: injectedMark)
+        e.post(tap: .cghidEventTap)
+    }
+
+    func releaseAll() {
+        for b in Array(buttons) { button(b, down: false) }
+    }
+}
+
+// MARK: - 설정 창
+
+final class SettingsWindow: NSObject {
+    private let window: NSWindow
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let pcLabel = NSTextField(labelWithString: "")
+    private let pairResult = NSTextField(labelWithString: "")
+    private var hotkeyLabels: [NSTextField] = []
+    private var changeButtons: [NSButton] = []
+    private let linkCheck = NSButton(checkboxWithTitle: "키보드를 전환할 때 트랙패드도 함께 전환", target: nil, action: nil)
+    private let loginCheck = NSButton(checkboxWithTitle: "로그인할 때 자동으로 실행", target: nil, action: nil)
+    private let speedPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let speeds: [Double] = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+    private let width: CGFloat = 500
+    private let height: CGFloat = 470
+
+    override init() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 470),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "KBShare 설정"
+        window.isReleasedWhenClosed = false
+        window.center()
+        build()
+    }
+
+    /// 위에서부터의 거리로 위치를 잡는다 (AppKit 좌표는 아래가 원점).
+    private func place(_ v: NSView, x: CGFloat, top: CGFloat, w: CGFloat, h: CGFloat) {
+        v.frame = NSRect(x: x, y: height - top - h, width: w, height: h)
+        window.contentView?.addSubview(v)
+    }
+
+    private func header(_ text: String, top: CGFloat) {
+        let l = NSTextField(labelWithString: text)
+        l.font = NSFont.boldSystemFont(ofSize: 13)
+        place(l, x: 20, top: top, w: width - 40, h: 18)
+    }
+
+    private func note(_ text: String, top: CGFloat, h: CGFloat) {
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = NSFont.systemFont(ofSize: 11)
+        l.textColor = .secondaryLabelColor
+        place(l, x: 20, top: top, w: width - 40, h: h)
+    }
+
+    private func build() {
+        statusLabel.font = NSFont.boldSystemFont(ofSize: 13)
+        place(statusLabel, x: 20, top: 18, w: width - 40, h: 18)
+
+        header("PC 연결", top: 52)
+        place(pcLabel, x: 20, top: 76, w: width - 40, h: 18)
+        let paste = NSButton(title: "클립보드에서 연결 코드 붙여넣기", target: self, action: #selector(pasteCode))
+        place(paste, x: 16, top: 100, w: 250, h: 30)
+        place(pairResult, x: 274, top: 106, w: width - 294, h: 18)
+        note("PC 트레이 아이콘 → 설정 → '연결 코드 복사'로 복사한 코드를 이 맥북으로 가져와 복사한 뒤 누르세요.",
+             top: 134, h: 30)
+
+        header("전환 단축키", top: 176)
+        for action in Action.allCases {
+            let top = 202 + CGFloat(action.rawValue) * 32
+            let name = NSTextField(labelWithString: action.title)
+            place(name, x: 20, top: top + 5, w: 150, h: 18)
+            let hk = NSTextField(labelWithString: "")
+            place(hk, x: 176, top: top + 5, w: 150, h: 18)
+            hotkeyLabels.append(hk)
+            let change = NSButton(title: "변경", target: self, action: #selector(changeHotkey(_:)))
+            change.tag = action.rawValue
+            place(change, x: 330, top: top, w: 72, h: 28)
+            changeButtons.append(change)
+            let clear = NSButton(title: "지우기", target: self, action: #selector(clearHotkey(_:)))
+            clear.tag = action.rawValue
+            place(clear, x: 404, top: top, w: 76, h: 28)
+        }
+        note("'변경'을 누른 뒤 원하는 조합(예: ⌃⌥⌘M)을 누르거나, 수정 키 하나를 빠르게 두 번 누르세요. Esc 로 취소합니다.",
+             top: 302, h: 30)
+
+        linkCheck.target = self
+        linkCheck.action = #selector(toggleLink)
+        place(linkCheck, x: 18, top: 344, w: width - 40, h: 20)
+
+        let speedLabel = NSTextField(labelWithString: "트랙패드 → PC 속도")
+        place(speedLabel, x: 20, top: 377, w: 140, h: 18)
+        for s in speeds { speedPopup.addItem(withTitle: s == 1.0 ? "1× (기본)" : "\(s)×") }
+        speedPopup.target = self
+        speedPopup.action = #selector(changeSpeed)
+        place(speedPopup, x: 164, top: 372, w: 120, h: 26)
+
+        loginCheck.target = self
+        loginCheck.action = #selector(toggleLogin)
+        place(loginCheck, x: 18, top: 408, w: width - 40, h: 20)
+
+        note("트랙패드를 PC 로 보내는 동안에는 맥북 화면을 클릭할 수 없습니다. 단축키로 되돌리세요.", top: 436, h: 18)
+    }
+
+    func show() {
+        refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func refresh() {
+        let s = controller.settings
+        statusLabel.stringValue = controller.statusText
+        pcLabel.stringValue = s.isPaired
+            ? "PC 주소: " + s.hosts.joined(separator: ", ")
+            : "아직 PC 와 연결하지 않았습니다."
+        for action in Action.allCases {
+            let recording = controller.recording == action
+            hotkeyLabels[action.rawValue].stringValue = recording ? "입력 대기 중…" : s.hotkeys[action.rawValue].text
+            changeButtons[action.rawValue].title = recording ? "취소" : "변경"
+        }
+        linkCheck.state = s.linkPointer ? .on : .off
+        if let i = speeds.firstIndex(of: s.pointerSpeed) { speedPopup.selectItem(at: i) }
+        loginCheck.state = loginItemEnabled() ? .on : .off
+        if #available(macOS 13.0, *) { loginCheck.isEnabled = true } else { loginCheck.isEnabled = false }
+    }
+
+    @objc private func pasteCode() {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        if controller.settings.applyPairingCode(text) {
+            pairResult.stringValue = "적용했습니다"
+            controller.applyConnectionSettings()
+        } else {
+            pairResult.stringValue = "연결 코드가 아닙니다"
+        }
+        refresh()
+    }
+
+    @objc private func changeHotkey(_ sender: NSButton) {
+        guard let action = Action(rawValue: sender.tag) else { return }
+        controller.recording = controller.recording == action ? nil : action
+        refresh()
+    }
+
+    @objc private func clearHotkey(_ sender: NSButton) {
+        guard let action = Action(rawValue: sender.tag) else { return }
+        controller.recording = nil
+        controller.setHotkey(action, Hotkey())
+    }
+
+    @objc private func toggleLink() {
+        controller.settings.linkPointer = linkCheck.state == .on
+        controller.settings.save()
+    }
+
+    @objc private func changeSpeed() {
+        let i = speedPopup.indexOfSelectedItem
+        guard i >= 0, i < speeds.count else { return }
+        controller.settings.pointerSpeed = speeds[i]
+        controller.settings.save()
+    }
+
+    @objc private func toggleLogin() {
+        setLoginItem(loginCheck.state == .on)
+        refresh()
+    }
+}
+
+func loginItemEnabled() -> Bool {
+    if #available(macOS 13.0, *) {
+        return SMAppService.mainApp.status == .enabled
+    }
+    return false
+}
+
+func setLoginItem(_ on: Bool) {
+    if #available(macOS 13.0, *) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            logLine("로그인 항목 변경 실패: \(error.localizedDescription)")
+        }
     }
 }
 
 // MARK: - 앱
 
-/// 수정 키 키코드 -> 좌우 공통 플래그 비트 (shift/control/option/command)
-let modifierFlag: [UInt16: UInt64] = [
-    56: 0x20000, 60: 0x20000,   // shift
-    59: 0x40000, 62: 0x40000,   // control
-    58: 0x80000, 61: 0x80000,   // option
-    55: 0x100000, 54: 0x100000, // command
-]
-let keyRightCommand: UInt16 = 54
-let keyCapsLock: UInt16 = 57
-
 final class Controller: NSObject, NSApplicationDelegate {
+    let settings = Settings()
+    let link = Link()
+    let injector = PointerInjector()
     var statusItem: NSStatusItem!
     var stateItem: NSMenuItem!
-    var toggleItem: NSMenuItem!
-    var link: Link!
-    var tap: CFMachPort?
-    var config: Config!
+    var actionItems: [NSMenuItem] = []
+    var settingsWindow: SettingsWindow!
+    var keyTap: CFMachPort?
+    var mouseTap: CFMachPort?
 
-    var remote = false          // true 면 키 입력이 데스크탑으로 간다
     var connected = false
-    var tapInstalled = false
+    var kbRemote = false     // 맥북 키보드 -> PC
+    var ptrRemote = false    // 맥북 트랙패드 -> PC
+    var pcMouse = false      // PC 마우스 -> 맥북
+    var statusText = ""
 
+    /// 설정 창에서 단축키 입력을 기다리는 중인 기능
+    var recording: Action?
+
+    // 키 상태
     var modifiersDown = Set<UInt16>()
-    var rcmdDownAt: TimeInterval = 0
-    var rcmdClean = false       // 오른쪽 Command 를 누른 뒤 다른 키가 끼어들지 않았는지
+    var swallowedKeys = Set<UInt16>()
+    var tapCode: UInt16?
+    var tapDownAt: TimeInterval = 0
+    var lastTapCode: UInt16?
     var lastTapAt: TimeInterval = 0
 
+    // 트랙패드 이동·스크롤의 소수점 누적
+    var accX = 0.0
+    var accY = 0.0
+    var accScrollY = 0.0
+    var accScrollX = 0.0
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard let cfg = loadConfig() else {
-            let alert = NSAlert()
-            alert.messageText = "KBShare"
-            alert.informativeText = "config.json 을 읽을 수 없습니다. build.sh 를 다시 실행해 주세요."
-            alert.runModal()
-            NSApp.terminate(nil)
-            return
-        }
-        config = cfg
+        settings.load()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
@@ -287,96 +768,264 @@ final class Controller: NSObject, NSApplicationDelegate {
         stateItem.isEnabled = false
         menu.addItem(stateItem)
         menu.addItem(NSMenuItem.separator())
-        toggleItem = NSMenuItem(title: "", action: #selector(toggleFromMenu), keyEquivalent: "")
-        toggleItem.target = self
-        menu.addItem(toggleItem)
+        for action in Action.allCases {
+            let item = NSMenuItem(title: action.title, action: #selector(menuAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = action.rawValue
+            menu.addItem(item)
+            actionItems.append(item)
+        }
         menu.addItem(NSMenuItem.separator())
+        let open = NSMenuItem(title: "설정…", action: #selector(openSettings), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
         let quit = NSMenuItem(title: "종료", action: #selector(quitApp), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
         statusItem.menu = menu
 
-        link = Link(cfg: cfg)
-        link.onState = { [weak self] up in
-            guard let self = self else { return }
-            self.connected = up
-            logLine(up ? "데스크탑 연결됨" : "데스크탑 연결 끊김 (remote=\(self.remote))")
-            if !up && self.remote {
-                // 연결이 끊기면 키보드를 맥북으로 되돌린다
-                self.remote = false
-                NSSound(named: "Basso")?.play()
-            }
-            self.updateUI()
-        }
+        settingsWindow = SettingsWindow()
+
+        link.onState = { [weak self] up in self?.connectionChanged(up) }
+        link.onMessage = { [weak self] type, data in self?.received(type, data) }
+        link.configure(hosts: settings.hosts, port: settings.port, key: settings.key)
         link.start()
 
         // 손쉬운 사용 권한 요청 (처음 한 번 시스템 안내가 뜬다)
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
-        installTap()
+        installTaps()
+        updateUI()
+        if !settings.isPaired { settingsWindow.show() }
+    }
+
+    // MARK: 연결
+
+    func applyConnectionSettings() {
+        link.configure(hosts: settings.hosts, port: settings.port, key: settings.key)
+    }
+
+    func connectionChanged(_ up: Bool) {
+        connected = up
+        logLine(up ? "PC 연결됨" : "PC 연결 끊김")
+        if !up {
+            // 연결이 끊기면 모든 입력을 맥북으로 되돌린다
+            let wasActive = kbRemote || ptrRemote || pcMouse
+            kbRemote = false
+            stopPointerCapture()
+            if pcMouse {
+                pcMouse = false
+                injector.releaseAll()
+            }
+            if wasActive { NSSound(named: "Basso")?.play() }
+        }
         updateUI()
     }
 
-    func installTap() {
-        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+    func received(_ type: UInt8, _ d: [UInt8]) {
+        switch type {
+        case Msg.pcMouseState:
+            guard let first = d.first else { return }
+            let on = first != 0
+            guard on != pcMouse else { return }
+            pcMouse = on
+            logLine(on ? "PC 마우스 → 맥북 시작" : "PC 마우스 → 맥북 종료")
+            if on {
+                if ptrRemote { setPointer(false, sound: false) }
+                injector.begin()
+            } else {
+                injector.releaseAll()
+            }
+            NSSound(named: on ? "Tink" : "Pop")?.play()
+            updateUI()
+        case Msg.mouseMove:
+            guard pcMouse, d.count >= 4 else { return }
+            injector.move(dx: s16(d, 0), dy: s16(d, 2))
+        case Msg.mouseButton:
+            guard pcMouse, d.count >= 2 else { return }
+            injector.button(Int(d[0]), down: d[1] != 0)
+        case Msg.scroll:
+            guard pcMouse, d.count >= 4 else { return }
+            injector.scroll(dy: s16(d, 0), dx: s16(d, 2))
+        default:
+            break
+        }
+    }
+
+    // MARK: 전환
+
+    func sendState() {
+        link.send(Msg.macState, [UInt8((kbRemote ? 1 : 0) | (ptrRemote ? 2 : 0))])
+    }
+
+    func setKeyboard(_ on: Bool, sound: Bool = true) {
+        guard on != kbRemote else { return }
+        if on && !(connected && keyTap != nil) {
+            NSSound.beep()
+            return
+        }
+        kbRemote = on
+        logLine(on ? "키보드 → PC" : "키보드 → 맥북")
+        if !on { link.send(Msg.releaseAll, []) }
+        sendState()
+        if settings.linkPointer { setPointer(on, sound: false) }
+        if sound { NSSound(named: on ? "Tink" : "Pop")?.play() }
+        updateUI()
+    }
+
+    func setPointer(_ on: Bool, sound: Bool = true) {
+        guard on != ptrRemote else { return }
+        if on {
+            guard connected, let t = mouseTap else {
+                NSSound.beep()
+                return
+            }
+            if pcMouse { link.send(Msg.pcMouseRequest, [0]) }
+            accX = 0
+            accY = 0
+            accScrollX = 0
+            accScrollY = 0
+            CGAssociateMouseAndMouseCursorPosition(0)   // 맥북 포인터는 제자리에 세워 둔다
+            CGEvent.tapEnable(tap: t, enable: true)
+            ptrRemote = true
+        } else {
+            stopPointerCapture()
+        }
+        logLine(on ? "트랙패드 → PC" : "트랙패드 → 맥북")
+        sendState()
+        if sound { NSSound(named: on ? "Tink" : "Pop")?.play() }
+        updateUI()
+    }
+
+    private func stopPointerCapture() {
+        guard ptrRemote else { return }
+        ptrRemote = false
+        if let t = mouseTap { CGEvent.tapEnable(tap: t, enable: false) }
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    func fire(_ action: Action) {
+        switch action {
+        case .keyboard:
+            setKeyboard(!kbRemote)
+        case .pointer:
+            setPointer(!ptrRemote)
+        case .pcMouse:
+            guard connected else {
+                NSSound.beep()
+                return
+            }
+            link.send(Msg.pcMouseRequest, [2])   // PC 쪽에서 켜고 끈 뒤 결과를 알려 준다
+        }
+    }
+
+    func setHotkey(_ action: Action, _ hotkey: Hotkey) {
+        // 같은 단축키가 다른 기능에 있으면 그쪽은 지운다
+        if hotkey.kind != "none" {
+            for other in Action.allCases where other != action && settings.hotkeys[other.rawValue] == hotkey {
+                settings.hotkeys[other.rawValue] = Hotkey()
+            }
+        }
+        settings.hotkeys[action.rawValue] = hotkey
+        settings.save()
+        settingsWindow.refresh()
+        updateUI()
+    }
+
+    // MARK: 입력 가로채기
+
+    func installTaps() {
+        let keyMask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
             | (CGEventMask(1) << CGEventType.keyUp.rawValue)
             | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
-        let created = CGEvent.tapCreate(
+        let createdKeyTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: mask,
+            eventsOfInterest: keyMask,
             callback: { _, type, event, _ in
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    logLine("키 가로채기가 꺼짐 (" + (type == .tapDisabledByTimeout ? "timeout" : "userInput") + ") -> 다시 켬")
-                    if let t = controller.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                    logLine("키 가로채기가 꺼짐 -> 다시 켬")
+                    if let t = controller.keyTap { CGEvent.tapEnable(tap: t, enable: true) }
                     return Unmanaged.passUnretained(event)
                 }
-                return controller.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
+                return controller.handleKey(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
             },
             userInfo: nil)
-        guard let t = created else {
+        guard let kt = createdKeyTap else {
             // 권한이 아직 없으면 2초마다 다시 시도
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.installTap() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.installTaps() }
             return
         }
-        tap = t
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
-        tapInstalled = true
-        logLine("키 가로채기 설치됨")
+        keyTap = kt
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, kt, 0), .commonModes)
+        CGEvent.tapEnable(tap: kt, enable: true)
+
+        let mouseTypes: [CGEventType] = [
+            .mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDown, .otherMouseUp,
+            .otherMouseDragged, .scrollWheel,
+        ]
+        var mouseMask: CGEventMask = 0
+        for t in mouseTypes { mouseMask |= CGEventMask(1) << t.rawValue }
+        let createdMouseTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mouseMask,
+            callback: { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    return Unmanaged.passUnretained(event)   // 감시 타이머가 다시 켠다
+                }
+                return controller.handleMouse(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
+            },
+            userInfo: nil)
+        if let mt = createdMouseTap {
+            mouseTap = mt
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, mt, 0), .commonModes)
+            CGEvent.tapEnable(tap: mt, enable: false)   // 트랙패드를 PC 로 보낼 때만 켠다
+        }
+        logLine("입력 가로채기 설치됨")
+
+        // 시스템이 가로채기를 알림 없이 꺼 버리는 경우에 대비한 감시
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self = self, let t = self.tap else { return }
-            if !CGEvent.tapIsEnabled(tap: t) {
-                logLine("키 가로채기가 알림 없이 꺼져 있음 -> 다시 켬 (remote=\(self.remote))")
+            guard let self = self else { return }
+            if let t = self.keyTap, !CGEvent.tapIsEnabled(tap: t) {
+                logLine("키 가로채기가 알림 없이 꺼져 있음 -> 다시 켬")
+                CGEvent.tapEnable(tap: t, enable: true)
+            }
+            if self.ptrRemote, let t = self.mouseTap, !CGEvent.tapIsEnabled(tap: t) {
                 CGEvent.tapEnable(tap: t, enable: true)
             }
         }
         updateUI()
     }
 
+    private func resetTaps() {
+        tapCode = nil
+        lastTapCode = nil
+    }
+
+    private func sendKey(_ code: UInt16, down: Bool) {
+        link.send(Msg.key, be16(Int(code)) + [down ? 1 : 0])
+    }
+
     /// 키 이벤트 처리. true 를 돌려주면 맥북에는 입력되지 않는다.
-    func handle(type: CGEventType, event: CGEvent) -> Bool {
+    func handleKey(type: CGEventType, event: CGEvent) -> Bool {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let now = ProcessInfo.processInfo.systemUptime
+        let flags = event.flags.rawValue
 
         if type == .flagsChanged {
             if code == keyCapsLock {
-                rcmdClean = false
-                lastTapAt = 0
-                guard remote else { return false }
-                logLine("CapsLock 이벤트 flags=0x" + String(event.flags.rawValue, radix: 16))
-                link.sendTap(code)
-                return false // 맥의 Caps Lock 처리는 건드리지 않는다
+                resetTaps()
+                if kbRemote { link.send(Msg.tap, be16(Int(code))) }
+                return false   // 맥의 Caps Lock 처리는 건드리지 않는다
             }
-            guard let flag = modifierFlag[code] else {
-                if remote { logLine("기타 수정 키 code=\(code) flags=0x" + String(event.flags.rawValue, radix: 16)) }
-                return false // fn 등
-            }
+            guard let flag = modifierFlag[code] else { return false }   // fn 등
             // 눌림/뗌 판정: 해당 종류의 플래그가 꺼졌으면 뗌, 켜져 있으면 이 키의 상태를 뒤집는다
             let down: Bool
-            if event.flags.rawValue & flag == 0 {
+            if flags & flag == 0 {
                 down = false
                 for (k, f) in modifierFlag where f == flag { modifiersDown.remove(k) }
             } else if modifiersDown.contains(code) {
@@ -387,81 +1036,191 @@ final class Controller: NSObject, NSApplicationDelegate {
                 modifiersDown.insert(code)
             }
 
-            if code == keyRightCommand {
-                if down {
-                    rcmdDownAt = now
-                    rcmdClean = true
-                } else if rcmdClean && now - rcmdDownAt < 0.3 {
-                    rcmdClean = false
-                    if now - lastTapAt < 0.45 {
-                        // 오른쪽 Command 두 번: 전환
-                        lastTapAt = 0
-                        let wasRemote = remote
-                        if wasRemote { link.sendKey(code, down: false) }
-                        toggle()
-                        return wasRemote
-                    }
-                    lastTapAt = now
+            let wasRemote = kbRemote
+            if wasRemote { sendKey(code, down: down) }
+
+            // 수정 키 하나를 빠르게 두 번 누르는 단축키
+            if down {
+                if modifiersDown.count == 1 {
+                    tapCode = code
+                    tapDownAt = now
                 } else {
-                    rcmdClean = false
+                    resetTaps()
+                }
+            } else if tapCode == code && now - tapDownAt < 0.3 {
+                tapCode = nil
+                if lastTapCode == code && now - lastTapAt < 0.45 {
+                    lastTapCode = nil
+                    doubleTapped(code)
+                } else {
+                    lastTapCode = code
+                    lastTapAt = now
                 }
             } else {
-                rcmdClean = false
-                lastTapAt = 0
+                resetTaps()
             }
+            return wasRemote
+        }
 
-            guard remote else { return false }
-            link.sendKey(code, down: down)
+        resetTaps()
+        if type == .keyUp {
+            if swallowedKeys.remove(code) != nil { return true }
+            guard kbRemote else { return false }
+            sendKey(code, down: false)
             return true
         }
 
-        // keyDown / keyUp
-        rcmdClean = false
-        lastTapAt = 0
-        guard remote else { return false }
-        link.sendKey(code, down: type == .keyDown)
+        // keyDown
+        if swallowedKeys.contains(code) { return true }
+        let mods = flags & allModFlags
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        if let target = recording {
+            if !isRepeat {
+                if code == keyEscape {
+                    recording = nil
+                    settingsWindow.refresh()
+                } else if mods != 0 {
+                    recording = nil
+                    setHotkey(target, Hotkey(kind: "combo", keyCode: code, mods: mods))
+                } else {
+                    NSSound.beep()   // 글자 키 하나만으로는 단축키를 만들지 않는다
+                }
+            }
+            swallowedKeys.insert(code)
+            return true
+        }
+
+        if !isRepeat && mods != 0 {
+            var fired = false
+            for action in Action.allCases {
+                let h = settings.hotkeys[action.rawValue]
+                if h.kind == "combo" && h.keyCode == code && h.mods == mods {
+                    fire(action)
+                    fired = true
+                }
+            }
+            if fired {
+                swallowedKeys.insert(code)
+                return true
+            }
+        }
+
+        guard kbRemote else { return false }
+        sendKey(code, down: true)
         return true
     }
 
-    func toggle() {
-        if remote {
-            remote = false
-            logLine("맥북으로 전환")
-            link.sendReleaseAll()
-            link.sendMode(false)
-            NSSound(named: "Pop")?.play()
-        } else {
-            guard connected, tapInstalled else {
-                NSSound.beep()
-                return
-            }
-            remote = true
-            logLine("데스크탑으로 전환")
-            link.sendMode(true)
-            NSSound(named: "Tink")?.play()
+    private func doubleTapped(_ code: UInt16) {
+        let hotkey = Hotkey(kind: "double", keyCode: code, mods: 0)
+        if let target = recording {
+            recording = nil
+            setHotkey(target, hotkey)
+            return
         }
-        updateUI()
+        for action in Action.allCases where settings.hotkeys[action.rawValue] == hotkey {
+            fire(action)
+        }
     }
 
-    @objc func toggleFromMenu() { toggle() }
+    /// 트랙패드/마우스 이벤트 처리 (트랙패드 → PC 일 때만 켜져 있다). true 면 맥북에는 전달되지 않는다.
+    func handleMouse(type: CGEventType, event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.eventSourceUserData) == injectedMark { return false }
+        guard ptrRemote else { return false }
+
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            accX += Double(event.getIntegerValueField(.mouseEventDeltaX)) * settings.pointerSpeed
+            accY += Double(event.getIntegerValueField(.mouseEventDeltaY)) * settings.pointerSpeed
+            let dx = Int(accX.rounded(.towardZero))
+            let dy = Int(accY.rounded(.towardZero))
+            accX -= Double(dx)
+            accY -= Double(dy)
+            if dx != 0 || dy != 0 { link.send(Msg.mouseMove, be16(dx) + be16(dy)) }
+        case .leftMouseDown:
+            link.send(Msg.mouseButton, [0, 1])
+        case .leftMouseUp:
+            link.send(Msg.mouseButton, [0, 0])
+        case .rightMouseDown:
+            link.send(Msg.mouseButton, [1, 1])
+        case .rightMouseUp:
+            link.send(Msg.mouseButton, [1, 0])
+        case .otherMouseDown, .otherMouseUp:
+            let n = event.getIntegerValueField(.mouseEventButtonNumber)
+            let button: UInt8 = n == 2 ? 2 : (n == 3 ? 3 : 4)
+            link.send(Msg.mouseButton, [button, type == .otherMouseDown ? 1 : 0])
+        case .scrollWheel:
+            // Windows 휠 단위(한 칸 = 120)로 바꾼다. 트랙패드는 픽셀 단위로 온다.
+            var vy: Double
+            var vx: Double
+            if event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+                vy = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) * 3
+                vx = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)) * 3
+            } else {
+                vy = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1)) * 120
+                vx = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2)) * 120
+            }
+            vx = -vx   // 가로 방향은 부호가 반대
+            accScrollY += vy
+            accScrollX += vx
+            let sy = Int(accScrollY.rounded(.towardZero))
+            let sx = Int(accScrollX.rounded(.towardZero))
+            accScrollY -= Double(sy)
+            accScrollX -= Double(sx)
+            if sy != 0 || sx != 0 { link.send(Msg.scroll, be16(sy) + be16(sx)) }
+        default:
+            break
+        }
+        return true
+    }
+
+    // MARK: 메뉴
+
+    @objc func menuAction(_ sender: NSMenuItem) {
+        guard let action = Action(rawValue: sender.tag) else { return }
+        fire(action)
+    }
+
+    @objc func openSettings() {
+        settingsWindow.show()
+    }
 
     @objc func quitApp() {
-        if remote { toggle() }
+        if kbRemote { setKeyboard(false, sound: false) }
+        if ptrRemote { setPointer(false, sound: false) }
+        if pcMouse { link.send(Msg.pcMouseRequest, [0]) }
         NSApp.terminate(nil)
     }
 
     func updateUI() {
-        statusItem.button?.title = remote ? "⌨ PC" : "⌨ Mac"
-        if !tapInstalled {
-            stateItem.title = "손쉬운 사용 권한이 필요합니다 (허용 후 앱 재실행)"
-        } else if remote {
-            stateItem.title = "키보드가 데스크탑으로 가는 중"
-        } else if connected {
-            stateItem.title = "데스크탑 연결됨"
+        var title = kbRemote ? "⌨ PC" : "⌨ Mac"
+        if ptrRemote { title += " 🖱→PC" }
+        if pcMouse { title += " 🖱←PC" }
+        statusItem.button?.title = title
+
+        if !settings.isPaired {
+            statusText = "PC 와 연결되지 않음 — 설정에서 연결 코드를 넣어 주세요"
+        } else if keyTap == nil {
+            statusText = "손쉬운 사용 권한이 필요합니다 (허용 후 앱 재실행)"
+        } else if !connected {
+            statusText = "PC 를 찾는 중…"
         } else {
-            stateItem.title = "데스크탑을 찾는 중… (" + config.hosts.joined(separator: ", ") + ")"
+            var parts: [String] = []
+            if kbRemote { parts.append("키보드 → PC") }
+            if ptrRemote { parts.append("트랙패드 → PC") }
+            if pcMouse { parts.append("PC 마우스 → 맥북") }
+            statusText = parts.isEmpty ? "PC 연결됨" : parts.joined(separator: ", ")
         }
-        toggleItem.title = remote ? "맥북으로 되돌리기 (오른쪽 ⌘ 두 번)" : "데스크탑으로 전환 (오른쪽 ⌘ 두 번)"
+        stateItem.title = statusText
+
+        let active = [kbRemote, ptrRemote, pcMouse]
+        for action in Action.allCases {
+            let item = actionItems[action.rawValue]
+            item.state = active[action.rawValue] ? .on : .off
+            let hk = settings.hotkeys[action.rawValue]
+            item.title = action.title + (hk.kind == "none" ? "" : "   (" + hk.text + ")")
+        }
+        settingsWindow?.refresh()
     }
 }
 

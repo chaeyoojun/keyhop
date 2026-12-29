@@ -3,22 +3,24 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>local.kbshare</string>
+    <string>io.github.chaeyoojun.kbshare</string>
     <key>CFBundleName</key>
+    <string>KBShare</string>
+    <key>CFBundleDisplayName</key>
     <string>KBShare</string>
     <key>CFBundleExecutable</key>
     <string>KBShare</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>__VERSION__</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>__VERSION__</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>12.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>같은 네트워크의 데스크탑으로 키 입력을 보냅니다.</string>
+    <string>같은 네트워크의 PC 와 키보드·마우스 입력을 주고받습니다.</string>
 </dict>
 </plist>
