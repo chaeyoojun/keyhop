@@ -1,4 +1,4 @@
-// KBShare (맥북): Windows PC 와 키보드·마우스를 주고받는 메뉴 막대 앱.
+// KeyHop (맥북): Windows PC 와 키보드·마우스를 주고받는 메뉴 막대 앱.
 //  - 맥북 키보드 / 트랙패드 입력을 PC 로 보낸다.
 //  - PC 마우스 입력을 받아 맥북 포인터를 움직인다.
 // 빌드: sh build.sh   (Xcode Command Line Tools 필요: xcode-select --install)
@@ -8,9 +8,9 @@ import CryptoKit
 import CommonCrypto
 import ServiceManagement
 
-// MARK: - 진단 로그 (~/Library/Logs/KBShare.log). 글자 키는 기록하지 않는다.
+// MARK: - 진단 로그 (~/Library/Logs/KeyHop.log). 글자 키는 기록하지 않는다.
 
-let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KBShare.log")
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KeyHop.log")
 let logFormatter: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -160,12 +160,19 @@ final class Settings {
 
     private var fileURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/KBShare")
+            .appendingPathComponent("Library/Application Support/KeyHop")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("settings.json")
     }
 
     func load() {
+        // 예전 이름(KBShare)으로 쓰던 설정이 있으면 이어받는다
+        let fm = FileManager.default
+        let oldURL = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/KBShare/settings.json")
+        if !fm.fileExists(atPath: fileURL.path) && fm.fileExists(atPath: oldURL.path) {
+            try? fm.copyItem(at: oldURL, to: fileURL)
+        }
         guard let data = try? Data(contentsOf: fileURL),
               let parsed = try? JSONSerialization.jsonObject(with: data),
               let o = parsed as? [String: Any] else { return }
@@ -258,7 +265,7 @@ func s16(_ d: [UInt8], _ offset: Int) -> Int {
 // 프레임: 길이(2) + IV(16) + AES-256-CBC(순번(8)+종류(1)+데이터) + HMAC-SHA256(32)
 
 final class Link {
-    private let queue = DispatchQueue(label: "kbshare.net")
+    private let queue = DispatchQueue(label: "keyhop.net")
     private var hosts: [String] = []
     private var port: UInt16 = 0
     private var key: [UInt8] = []
@@ -568,7 +575,7 @@ final class SettingsWindow: NSObject {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 470),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
-        window.title = "KBShare 설정"
+        window.title = "KeyHop 설정"
         window.isReleasedWhenClosed = false
         window.center()
         build()
@@ -760,6 +767,10 @@ final class Controller: NSObject, NSApplicationDelegate {
     var accScrollX = 0.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 예전 이름(KBShare)의 앱이 떠 있으면 종료시킨다 (둘이 함께 키를 가로채면 오동작한다)
+        for id in ["io.github.chaeyoojun.kbshare", "local.kbshare"] {
+            for old in NSRunningApplication.runningApplications(withBundleIdentifier: id) { old.terminate() }
+        }
         settings.load()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

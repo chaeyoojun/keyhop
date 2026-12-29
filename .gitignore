@@ -3,7 +3,7 @@ config.json
 *.log
 *.exe
 *.zip
-KBShare.app/
+KeyHop.app/
 .DS_Store
 dist/
 build/

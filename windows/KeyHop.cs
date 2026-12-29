@@ -1,4 +1,4 @@
-// KBShare (Windows): 노트북(맥북 또는 Windows 노트북)과 키보드·마우스를 주고받는 트레이 프로그램.
+// KeyHop (Windows): 노트북(맥북 또는 Windows 노트북)과 키보드·마우스를 주고받는 트레이 프로그램.
 // 역할이 두 가지다.
 //  - 데스크탑: 노트북의 키보드/트랙패드 입력을 받아 이 PC 에 넣고, 이 PC 의 마우스를 노트북으로 보낸다.
 //  - 노트북:   이 PC 의 키보드/트랙패드를 데스크탑으로 보내고, 데스크탑의 마우스를 받아 움직인다.
@@ -22,7 +22,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace KBShare
+namespace KeyHop
 {
     static class Native
     {
@@ -986,6 +986,102 @@ namespace KBShare
         }
     }
 
+    // 앱 아이콘: 키 두 개와 그 사이를 건너뛰는 화살표
+    static class Logo
+    {
+        public static readonly Color BrandTop = Color.FromArgb(124, 108, 255);
+        public static readonly Color BrandBottom = Color.FromArgb(72, 52, 222);
+
+        static GraphicsPath Rounded(float x, float y, float w, float h, float r)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = r * 2;
+            p.AddArc(x, y, d, d, 180, 90);
+            p.AddArc(x + w - d, y, d, d, 270, 90);
+            p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            p.AddArc(x, y + h - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // inset: 바탕 둘레의 여백 비율 (맥 아이콘은 여백을 둔다)
+        public static Bitmap Render(int size, Color top, Color bottom, float inset)
+        {
+            Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+                float o = size * inset, w = size - 2 * o;
+                using (GraphicsPath bg = Rounded(o, o, w, w, w * 0.225f))
+                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(o, o - 1, w, w + 2), top, bottom, 90f))
+                    g.FillPath(b, bg);
+                // 키 두 개: 왼쪽(출발)은 반투명, 오른쪽(도착)은 흰색
+                using (GraphicsPath k1 = Rounded(o + w * 0.15f, o + w * 0.53f, w * 0.30f, w * 0.30f, w * 0.07f))
+                using (SolidBrush b1 = new SolidBrush(Color.FromArgb(150, 255, 255, 255)))
+                    g.FillPath(b1, k1);
+                using (GraphicsPath k2 = Rounded(o + w * 0.55f, o + w * 0.53f, w * 0.30f, w * 0.30f, w * 0.07f))
+                using (SolidBrush b2 = new SolidBrush(Color.White))
+                    g.FillPath(b2, k2);
+                // 왼쪽 키에서 오른쪽 키로 건너뛰는 화살표
+                using (Pen pen = new Pen(Color.White, w * 0.065f))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Flat;
+                    g.DrawArc(pen, o + w * 0.30f, o + w * 0.20f, w * 0.40f, w * 0.50f, 180f, 168f);
+                }
+                PointF[] tip =
+                {
+                    new PointF(o + w * 0.60f, o + w * 0.385f),
+                    new PointF(o + w * 0.80f, o + w * 0.385f),
+                    new PointF(o + w * 0.70f, o + w * 0.50f)
+                };
+                using (SolidBrush wb = new SolidBrush(Color.White)) g.FillPolygon(wb, tip);
+            }
+            return bmp;
+        }
+
+        static byte[] Png(int size, float inset)
+        {
+            using (Bitmap b = Render(size, BrandTop, BrandBottom, inset))
+            using (MemoryStream ms = new MemoryStream())
+            {
+                b.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                return ms.ToArray();
+            }
+        }
+
+        // 저장소에 넣어 두는 아이콘 파일을 만든다: keyhop.ico (Windows), AppIcon.png (맥), icon.png (미리보기)
+        public static void Export(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, "icon.png"), Png(512, 0f));
+            File.WriteAllBytes(Path.Combine(dir, "AppIcon.png"), Png(1024, 0.098f));
+
+            int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 128, 256 };
+            List<byte[]> images = new List<byte[]>();
+            foreach (int s in sizes) images.Add(Png(s, 0f));
+            using (FileStream fs = File.Create(Path.Combine(dir, "keyhop.ico")))
+            using (BinaryWriter w = new BinaryWriter(fs))
+            {
+                w.Write((ushort)0); w.Write((ushort)1); w.Write((ushort)sizes.Length);
+                int offset = 6 + 16 * sizes.Length;
+                for (int i = 0; i < sizes.Length; i++)
+                {
+                    w.Write((byte)(sizes[i] == 256 ? 0 : sizes[i]));
+                    w.Write((byte)(sizes[i] == 256 ? 0 : sizes[i]));
+                    w.Write((byte)0); w.Write((byte)0);
+                    w.Write((ushort)1); w.Write((ushort)32);
+                    w.Write(images[i].Length);
+                    w.Write(offset);
+                    offset += images[i].Length;
+                }
+                foreach (byte[] img in images) w.Write(img);
+            }
+        }
+    }
+
     // 단축키(WM_HOTKEY)를 받는 보이지 않는 창
     sealed class MessageWindow : Control
     {
@@ -1432,12 +1528,13 @@ namespace KBShare
             this.app = app;
             bool laptop = app.Config.IsLaptop;
             SuspendLayout();
-            Text = "KBShare 설정";
+            Text = "KeyHop 설정";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Malgun Gothic", 9F);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             status.SetBounds(16, 14, 428, 22);
             status.Font = new Font(Font, FontStyle.Bold);
@@ -1465,7 +1562,7 @@ namespace KBShare
                 pair.Text = "노트북 연결";
                 pair.SetBounds(16, y, 428, 108);
                 Label pairHelp = new Label();
-                pairHelp.Text = "연결 코드를 복사해 노트북으로 보낸 뒤, 노트북의 KBShare 설정에서\r\n'클립보드에서 연결 코드 붙여넣기'를 누르세요.\r\n코드에 암호화 키가 들어 있으니 다른 사람과 공유하지 마세요.";
+                pairHelp.Text = "연결 코드를 복사해 노트북으로 보낸 뒤, 노트북의 KeyHop 설정에서\r\n'클립보드에서 연결 코드 붙여넣기'를 누르세요.\r\n코드에 암호화 키가 들어 있으니 다른 사람과 공유하지 마세요.";
                 pairHelp.SetBounds(12, 22, 404, 50);
                 Button copy = new Button();
                 copy.Text = "연결 코드 복사";
@@ -1525,7 +1622,7 @@ namespace KBShare
                 };
                 pasteResult.SetBounds(242, 51, 174, 20);
                 Label connHelp = new Label();
-                connHelp.Text = "데스크탑의 KBShare 설정에서 '연결 코드 복사'로 복사한 코드를 가져오세요.";
+                connHelp.Text = "데스크탑의 KeyHop 설정에서 '연결 코드 복사'로 복사한 코드를 가져오세요.";
                 connHelp.ForeColor = SystemColors.GrayText;
                 connHelp.SetBounds(12, 78, 404, 20);
                 conn.Controls.Add(peer);
@@ -1637,7 +1734,7 @@ namespace KBShare
             bool wantLaptop = roleLaptop.Checked;
             if (wantLaptop == app.Config.IsLaptop) return;
             DialogResult r = MessageBox.Show(this,
-                "역할을 바꾸면 KBShare 가 다시 시작됩니다. 계속할까요?", "KBShare",
+                "역할을 바꾸면 KeyHop 가 다시 시작됩니다. 계속할까요?", "KeyHop",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (r != DialogResult.OK)
             {
@@ -1658,7 +1755,7 @@ namespace KBShare
             bool functionKey = k >= Keys.F1 && k <= Keys.F24;
             if (mods == 0 && !functionKey) return; // 글자 키 하나만으로는 단축키를 만들지 않는다
             if (!app.SetPcMouseHotkey(mods, (uint)k))
-                MessageBox.Show(this, "다른 프로그램이 이미 쓰는 단축키입니다. 다른 조합을 눌러 주세요.", "KBShare");
+                MessageBox.Show(this, "다른 프로그램이 이미 쓰는 단축키입니다. 다른 조합을 눌러 주세요.", "KeyHop");
             RefreshAll();
         }
     }
@@ -1666,7 +1763,7 @@ namespace KBShare
     sealed class TrayApp : ApplicationContext
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunName = "KBShare";
+        const string RunName = "KeyHop";
 
         public readonly Config Config;
         public string StatusText = "";
@@ -1947,35 +2044,12 @@ namespace KBShare
 
             StatusText = text;
             stateItem.Text = text;
-            string tip = "KBShare - " + text;
+            string tip = "KeyHop - " + text;
             tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
             if (settings != null && !settings.IsDisposed) settings.RefreshAll();
 
-            using (Bitmap bmp = new Bitmap(32, 32))
+            using (Bitmap bmp = Logo.Render(32, color, color, 0f))
             {
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.Clear(Color.Transparent);
-                    using (GraphicsPath p = new GraphicsPath())
-                    {
-                        int r = 8;
-                        Rectangle rc = new Rectangle(1, 5, 30, 22);
-                        p.AddArc(rc.X, rc.Y, r, r, 180, 90);
-                        p.AddArc(rc.Right - r, rc.Y, r, r, 270, 90);
-                        p.AddArc(rc.Right - r, rc.Bottom - r, r, r, 0, 90);
-                        p.AddArc(rc.X, rc.Bottom - r, r, r, 90, 90);
-                        p.CloseFigure();
-                        using (SolidBrush b = new SolidBrush(color)) g.FillPath(b, p);
-                    }
-                    using (SolidBrush w = new SolidBrush(Color.White))
-                    {
-                        for (int row = 0; row < 2; row++)
-                            for (int col = 0; col < 5; col++)
-                                g.FillRectangle(w, 5 + col * 5, 10 + row * 5, 3, 3);
-                        g.FillRectangle(w, 9, 20, 14, 3);
-                    }
-                }
                 IntPtr h = bmp.GetHicon();
                 tray.Icon = Icon.FromHandle(h);
                 if (iconHandle != IntPtr.Zero) Native.DestroyIcon(iconHandle);
@@ -2018,10 +2092,13 @@ namespace KBShare
             // --config-dir <폴더>: 설정 폴더를 따로 지정 (시험용. 한 PC 에서 두 역할을 동시에 띄울 수 있다)
             string customDir = null;
             for (int i = 0; i + 1 < args.Length; i++)
+            {
                 if (args[i] == "--config-dir") customDir = Path.GetFullPath(args[i + 1]);
+                if (args[i] == "--export-icons") { Logo.Export(Path.GetFullPath(args[i + 1])); return; } // 아이콘 파일 생성용
+            }
 
             bool first;
-            string name = "KBShare.SingleInstance" + (customDir == null ? "" : "." + customDir.ToLowerInvariant().GetHashCode());
+            string name = "KeyHop.SingleInstance" + (customDir == null ? "" : "." + customDir.ToLowerInvariant().GetHashCode());
             instance = new Mutex(true, name, out first);
             if (!first) return;
             try
@@ -2032,9 +2109,17 @@ namespace KBShare
                 string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
                 string dir = customDir ?? exeDir;
                 if (customDir == null && !File.Exists(Path.Combine(exeDir, "config.json")))
-                    dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KBShare");
+                    dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KeyHop");
                 Directory.CreateDirectory(dir);
-                Log.PathName = Path.Combine(dir, "kbshare.log");
+                // 예전 이름(KBShare)으로 쓰던 설정이 있으면 이어받는다 (암호화 키가 유지되어 다시 연결하지 않아도 된다)
+                try
+                {
+                    string old = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KBShare", "config.json");
+                    string cur = Path.Combine(dir, "config.json");
+                    if (customDir == null && !File.Exists(cur) && File.Exists(old)) File.Copy(old, cur);
+                }
+                catch { }
+                Log.PathName = Path.Combine(dir, "keyhop.log");
                 try
                 {
                     FileInfo fi = new FileInfo(Log.PathName);
@@ -2049,7 +2134,7 @@ namespace KBShare
                 }
                 catch (Exception e)
                 {
-                    MessageBox.Show("config.json 을 읽을 수 없습니다.\n" + e.Message, "KBShare");
+                    MessageBox.Show("config.json 을 읽을 수 없습니다.\n" + e.Message, "KeyHop");
                     return;
                 }
                 KeyMap.Configure(cfg.Modifiers);

@@ -3,13 +3,15 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>io.github.chaeyoojun.kbshare</string>
+    <string>io.github.chaeyoojun.keyhop</string>
     <key>CFBundleName</key>
-    <string>KBShare</string>
+    <string>KeyHop</string>
     <key>CFBundleDisplayName</key>
-    <string>KBShare</string>
+    <string>KeyHop</string>
     <key>CFBundleExecutable</key>
-    <string>KBShare</string>
+    <string>KeyHop</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

@@ -1,4 +1,6 @@
-# KBShare
+<img src="docs/icon.png" width="96" align="right" alt="KeyHop 아이콘">
+
+# KeyHop
 
 노트북(맥북 또는 Windows 노트북)과 Windows 데스크탑이 같은 네트워크에 있을 때 키보드와 마우스를 서로 빌려 쓰는 도구입니다.
 
@@ -17,7 +19,7 @@
 
 ### 1. Windows PC
 
-1. [Releases](../../releases/latest) 에서 `KBShare-Setup.exe` 를 받아 설치합니다.
+1. [Releases](../../releases/latest) 에서 `KeyHop-Setup.exe` 를 받아 설치합니다.
    설치 프로그램이 방화벽 허용 규칙을 함께 등록합니다.
 2. 트레이의 키보드 아이콘을 더블클릭해 설정 창을 엽니다.
 3. **연결 코드 복사**를 누르고, 그 코드를 맥북으로 보냅니다 (메모, 메신저의 나에게 보내기 등).
@@ -27,23 +29,23 @@
 
 ### 2-A. 맥북
 
-1. [Releases](../../releases/latest) 에서 `KBShare.dmg` 를 받아 열고, KBShare 를 Applications 로 끌어다 놓습니다.
+1. [Releases](../../releases/latest) 에서 `KeyHop.dmg` 를 받아 열고, KeyHop 를 Applications 로 끌어다 놓습니다.
 2. 처음 실행할 때 "확인되지 않은 개발자" 경고가 뜨면
    시스템 설정 → 개인정보 보호 및 보안 → 아래쪽의 **그래도 열기**를 누릅니다.
    또는 터미널에서 다음을 실행합니다.
 
    ```sh
-   xattr -dr com.apple.quarantine /Applications/KBShare.app
+   xattr -dr com.apple.quarantine /Applications/KeyHop.app
    ```
 
-3. 시스템 설정 → 개인정보 보호 및 보안 → **손쉬운 사용**에서 KBShare 를 허용하고 앱을 다시 실행합니다.
+3. 시스템 설정 → 개인정보 보호 및 보안 → **손쉬운 사용**에서 KeyHop 를 허용하고 앱을 다시 실행합니다.
 4. PC 에서 받은 연결 코드를 복사한 상태로, 메뉴 막대의 `⌨ Mac` → 설정… →
    **클립보드에서 연결 코드 붙여넣기**를 누릅니다.
 5. 설정 창 맨 위에 "PC 연결됨"이 보이면 준비 완료입니다.
 
 ### 2-B. Windows 노트북
 
-1. 노트북에도 같은 `KBShare-Setup.exe` 를 설치합니다.
+1. 노트북에도 같은 `KeyHop-Setup.exe` 를 설치합니다.
 2. 트레이 아이콘을 더블클릭해 설정 창을 열고, **이 PC 의 역할**을 **노트북**으로 바꿉니다 (프로그램이 다시 시작됩니다).
 3. 데스크탑에서 받은 연결 코드를 복사한 상태로 **클립보드에서 연결 코드 붙여넣기**를 누릅니다.
 4. 맨 위에 "데스크탑 연결됨"이 보이면 준비 완료입니다.
@@ -92,7 +94,7 @@ Windows 노트북의 키는 변환 없이 그대로 전달됩니다 (한/영 키
 | Control | Win |
 | Caps Lock | Caps Lock |
 
-PC 의 `%APPDATA%\KBShare\config.json` 의 `modifiers` 에서 바꿀 수 있습니다 (트레이 메뉴 → 설정 폴더 열기).
+PC 의 `%APPDATA%\KeyHop\config.json` 의 `modifiers` 에서 바꿀 수 있습니다 (트레이 메뉴 → 설정 폴더 열기).
 바꾼 뒤 프로그램을 다시 실행하세요.
 사용할 수 있는 값: `lctrl` `rctrl` `lalt` `ralt` `lwin` `rwin` `lshift` `rshift` `caps` `hangul` `hanja` `none`
 
@@ -104,11 +106,11 @@ PC 의 `%APPDATA%\KBShare\config.json` 의 `modifiers` 에서 바꿀 수 있습�
 - 맥북의 Caps Lock(한/A) 키는 PC 모드에서도 맥북 자체의 입력 소스를 바꿉니다.
 - 트랙패드 제스처(핀치, 세 손가락 쓸기 등)는 PC 로 전달되지 않습니다.
 - 맥북 앱을 새 버전으로 바꾸면 손쉬운 사용 권한을 다시 허용해야 할 수 있습니다.
-- 로그: PC 는 설정 폴더의 `kbshare.log`, 맥북은 `~/Library/Logs/KBShare.log`. 글자 키 내용은 기록하지 않습니다.
+- 로그: PC 는 설정 폴더의 `keyhop.log`, 맥북은 `~/Library/Logs/KeyHop.log`. 글자 키 내용은 기록하지 않습니다.
 
 ## 직접 빌드
 
-- Windows: `windows\build.cmd` (Windows 기본 내장 컴파일러 사용). 설치 파일은 Inno Setup 6 으로 `installer\kbshare.iss` 를 컴파일합니다.
+- Windows: `windows\build.cmd` (Windows 기본 내장 컴파일러 사용). 설치 파일은 Inno Setup 6 으로 `installer\keyhop.iss` 를 컴파일합니다.
 - 맥북: `sh mac/build.sh` (Xcode Command Line Tools 필요). 배포용 dmg 는 `sh mac/build.sh release`.
 - `v*` 태그를 올리면 GitHub Actions 가 두 플랫폼을 빌드해 릴리스에 올립니다.
 
