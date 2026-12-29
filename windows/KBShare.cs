@@ -1,8 +1,11 @@
-// KBShare (Windows): 맥북과 키보드·마우스를 주고받는 트레이 프로그램.
-//  - 맥북 키보드/트랙패드 입력을 받아 이 PC 에 입력한다.
-//  - 이 PC 의 마우스를 맥북으로 보낸다 (단축키 또는 트레이 메뉴로 전환).
+// KBShare (Windows): 노트북(맥북 또는 Windows 노트북)과 키보드·마우스를 주고받는 트레이 프로그램.
+// 역할이 두 가지다.
+//  - 데스크탑: 노트북의 키보드/트랙패드 입력을 받아 이 PC 에 넣고, 이 PC 의 마우스를 노트북으로 보낸다.
+//  - 노트북:   이 PC 의 키보드/트랙패드를 데스크탑으로 보내고, 데스크탑의 마우스를 받아 움직인다.
 // 빌드: build.cmd  (Windows 기본 내장 .NET Framework 컴파일러 사용, 추가 설치 없음)
 using System;
+using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -28,6 +31,9 @@ namespace KBShare
 
         [StructLayout(LayoutKind.Sequential)]
         public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public IntPtr dwExtraInfo; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
 
         public delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
@@ -73,16 +79,70 @@ namespace KBShare
     static class Msg
     {
         public const byte Ping = 0, Key = 1, Tap = 2, ReleaseAll = 3, MacState = 4,
-            MouseMove = 5, MouseButton = 6, Scroll = 7, PcMouseRequest = 8, PcMouseState = 9;
+            MouseMove = 5, MouseButton = 6, Scroll = 7, PcMouseRequest = 8, PcMouseState = 9, RawKey = 10;
+    }
+
+    // 노트북 역할에서 쓰는 전환 단축키
+    struct Hotkey
+    {
+        public int Kind;   // 0 없음, 1 수정 키 두 번, 2 조합
+        public uint Vk;
+        public uint Mods;  // Alt 1, Ctrl 2, Shift 4, Win 8
+
+        public Hotkey(int kind, uint vk, uint mods) { Kind = kind; Vk = vk; Mods = mods; }
+
+        public bool Same(Hotkey o) { return Kind == o.Kind && Vk == o.Vk && Mods == o.Mods; }
+
+        public string Text
+        {
+            get
+            {
+                if (Kind == 1)
+                {
+                    string n;
+                    switch (Vk)
+                    {
+                        case 0xA0: n = "왼쪽 Shift"; break;
+                        case 0xA1: n = "오른쪽 Shift"; break;
+                        case 0xA2: n = "왼쪽 Ctrl"; break;
+                        case 0xA3: n = "오른쪽 Ctrl"; break;
+                        case 0xA4: n = "왼쪽 Alt"; break;
+                        case 0xA5: n = "오른쪽 Alt"; break;
+                        case 0x5B: n = "왼쪽 Win"; break;
+                        case 0x5C: n = "오른쪽 Win"; break;
+                        default: n = "키 " + Vk; break;
+                    }
+                    return n + " 두 번";
+                }
+                if (Kind == 2) return TrayApp.HotkeyText(Mods, Vk);
+                return "(없음)";
+            }
+        }
     }
 
     sealed class Config
     {
         public string FilePath;
+        public string Role = "desktop";    // desktop(입력을 받는 쪽) | laptop(키보드를 빌려주는 쪽)
         public int Port = 24900;
         public byte[] Key;
         public uint PmHotkeyMods = 3;      // Ctrl+Alt
         public uint PmHotkeyVk = 0x4D;     // M
+
+        // 노트북 역할: 접속할 데스크탑 정보와 단축키
+        public List<string> PeerHosts = new List<string>();
+        public int PeerPort = 24900;
+        public byte[] PeerKey = new byte[0];
+        public bool LinkPointer;
+        public Hotkey[] LaptopHotkeys =
+        {
+            new Hotkey(1, 0xA3, 0),   // 키보드 -> 데스크탑: 오른쪽 Ctrl 두 번
+            new Hotkey(2, 0x4D, 3),   // 트랙패드 -> 데스크탑: Ctrl+Alt+M
+            new Hotkey(2, 0x50, 3)    // 데스크탑 마우스 -> 노트북: Ctrl+Alt+P
+        };
+
+        public bool IsLaptop { get { return Role == "laptop"; } }
+        public bool Paired { get { return PeerHosts.Count > 0 && PeerKey.Length == 32; } }
         public Dictionary<string, string> Modifiers = DefaultModifiers();
 
         public static Dictionary<string, string> DefaultModifiers()
@@ -118,6 +178,25 @@ namespace KBShare
             if (c.Key.Length != 32) throw new Exception("config.json 의 key 는 64자리 16진수여야 합니다.");
             if (o.ContainsKey("pc_mouse_hotkey_mods")) c.PmHotkeyMods = Convert.ToUInt32(o["pc_mouse_hotkey_mods"]);
             if (o.ContainsKey("pc_mouse_hotkey_vk")) c.PmHotkeyVk = Convert.ToUInt32(o["pc_mouse_hotkey_vk"]);
+            if (o.ContainsKey("role") && Convert.ToString(o["role"]) == "laptop") c.Role = "laptop";
+            if (o.ContainsKey("peer_port")) c.PeerPort = Convert.ToInt32(o["peer_port"]);
+            if (o.ContainsKey("peer_key")) c.PeerKey = Unhex(Convert.ToString(o["peer_key"]));
+            if (o.ContainsKey("link_pointer")) c.LinkPointer = Convert.ToBoolean(o["link_pointer"]);
+            if (o.ContainsKey("peer_hosts"))
+            {
+                IList hosts = o["peer_hosts"] as IList;
+                if (hosts != null) foreach (object h in hosts) c.PeerHosts.Add(Convert.ToString(h));
+            }
+            if (o.ContainsKey("laptop_hotkeys"))
+            {
+                IList list = o["laptop_hotkeys"] as IList;
+                for (int i = 0; list != null && i < list.Count && i < c.LaptopHotkeys.Length; i++)
+                {
+                    IList h = list[i] as IList;
+                    if (h != null && h.Count == 3)
+                        c.LaptopHotkeys[i] = new Hotkey(Convert.ToInt32(h[0]), Convert.ToUInt32(h[1]), Convert.ToUInt32(h[2]));
+                }
+            }
             if (o.ContainsKey("modifiers"))
             {
                 Dictionary<string, object> m = o["modifiers"] as Dictionary<string, object>;
@@ -136,6 +215,17 @@ namespace KBShare
             sb.Append("  \"key\": \"" + Hex(Key) + "\",\r\n");
             sb.Append("  \"pc_mouse_hotkey_mods\": " + PmHotkeyMods + ",\r\n");
             sb.Append("  \"pc_mouse_hotkey_vk\": " + PmHotkeyVk + ",\r\n");
+            sb.Append("  \"role\": \"" + Role + "\",\r\n");
+            sb.Append("  \"peer_hosts\": [");
+            for (int n = 0; n < PeerHosts.Count; n++) sb.Append((n > 0 ? ", " : "") + "\"" + PeerHosts[n] + "\"");
+            sb.Append("],\r\n");
+            sb.Append("  \"peer_port\": " + PeerPort + ",\r\n");
+            sb.Append("  \"peer_key\": \"" + Hex(PeerKey) + "\",\r\n");
+            sb.Append("  \"link_pointer\": " + (LinkPointer ? "true" : "false") + ",\r\n");
+            sb.Append("  \"laptop_hotkeys\": [");
+            for (int n = 0; n < LaptopHotkeys.Length; n++)
+                sb.Append((n > 0 ? ", " : "") + "[" + LaptopHotkeys[n].Kind + ", " + LaptopHotkeys[n].Vk + ", " + LaptopHotkeys[n].Mods + "]");
+            sb.Append("],\r\n");
             sb.Append("  \"modifiers\": {\r\n");
             int i = 0;
             foreach (KeyValuePair<string, string> kv in Modifiers)
@@ -172,6 +262,32 @@ namespace KBShare
             sb.Append("],\"p\":" + Port + ",\"k\":\"" + Hex(Key) + "\"}");
             string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString()));
             return "KBS1-" + b64.Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        }
+
+        // 데스크탑에서 복사한 연결 코드를 적용한다 (노트북 역할)
+        public bool ApplyPairingCode(string raw)
+        {
+            try
+            {
+                string code = (raw ?? "").Trim();
+                if (!code.StartsWith("KBS1-")) return false;
+                string b64 = code.Substring(5).Replace('-', '+').Replace('_', '/');
+                while (b64.Length % 4 != 0) b64 += "=";
+                string json = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+                Dictionary<string, object> o = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                IList hosts = o["h"] as IList;
+                byte[] key = Unhex(Convert.ToString(o["k"]));
+                int port = Convert.ToInt32(o["p"]);
+                if (hosts == null || hosts.Count == 0 || key.Length != 32 || port <= 0 || port > 65535) return false;
+                List<string> list = new List<string>();
+                foreach (object h in hosts) list.Add(Convert.ToString(h));
+                PeerHosts = list;
+                PeerPort = port;
+                PeerKey = key;
+                Save();
+                return true;
+            }
+            catch { return false; }
         }
 
         public static string Hex(byte[] b)
@@ -333,6 +449,18 @@ namespace KBShare
             }
         }
 
+        // Windows 노트북이 보낸 키: 스캔코드(또는 가상키)를 변환 없이 그대로 넣는다
+        public static void RawKey(int code, bool down)
+        {
+            if ((code & 0xFF) == 0) return;
+            lock (Gate)
+            {
+                if (down) Down.Add(code);
+                else if (!Down.Remove(code)) return;
+                Send(code, down);
+            }
+        }
+
         // Caps Lock 처럼 누름/뗌 구분 없이 한 번씩만 오는 키
         public static void Tap(int macCode)
         {
@@ -399,14 +527,15 @@ namespace KBShare
         readonly byte[] txEnc, txMac, rxEnc, rxMac;
         ulong txSeq, rxSeq;
 
-        public Session(string peer, NetworkStream s, byte[] psk, byte[] nonces)
+        public Session(string peer, NetworkStream s, byte[] psk, byte[] nonces, bool client)
         {
             Peer = peer;
             stream = s;
-            rxEnc = Derive(psk, "c2s-enc", nonces);
-            rxMac = Derive(psk, "c2s-mac", nonces);
-            txEnc = Derive(psk, "s2c-enc", nonces);
-            txMac = Derive(psk, "s2c-mac", nonces);
+            string tx = client ? "c2s" : "s2c", rx = client ? "s2c" : "c2s";
+            rxEnc = Derive(psk, rx + "-enc", nonces);
+            rxMac = Derive(psk, rx + "-mac", nonces);
+            txEnc = Derive(psk, tx + "-enc", nonces);
+            txMac = Derive(psk, tx + "-mac", nonces);
         }
 
         static byte[] Derive(byte[] psk, string label, byte[] nonces)
@@ -597,14 +726,14 @@ namespace KBShare
                 // 핸드셰이크: "KBS2" + 클라이언트 난수 16바이트 -> 서버 난수 16바이트
                 byte[] hello = Session.ReadExact(s, 20);
                 if (hello[0] != 'K' || hello[1] != 'B' || hello[2] != 'S' || hello[3] != '2')
-                    throw new Exception("프로토콜 불일치 (맥북 앱과 버전이 다를 수 있습니다)");
+                    throw new Exception("프로토콜 불일치 (노트북 쪽 앱과 버전이 다를 수 있습니다)");
                 byte[] nonces = new byte[32];
                 Buffer.BlockCopy(hello, 4, nonces, 0, 16);
                 byte[] sn = new byte[16];
                 using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(sn);
                 Buffer.BlockCopy(sn, 0, nonces, 16, 16);
                 s.Write(sn, 0, 16);
-                sess = new Session(peer, s, cfg.Key, nonces);
+                sess = new Session(peer, s, cfg.Key, nonces, false);
 
                 while (true)
                 {
@@ -627,6 +756,9 @@ namespace KBShare
                             break;
                         case Msg.Tap:
                             if (m.Length >= 3) Injector.Tap((m[1] << 8) | m[2]);
+                            break;
+                        case Msg.RawKey:
+                            if (m.Length >= 4) Injector.RawKey((m[1] << 8) | m[2], m[3] != 0);
                             break;
                         case Msg.ReleaseAll:
                             Injector.ReleaseKeys();
@@ -681,12 +813,14 @@ namespace KBShare
         }
     }
 
-    // 이 PC 의 마우스를 가로채 맥북으로 보낸다
-    sealed class PcMouse
+    // 이 PC 의 마우스(트랙패드)를 가로채 상대 기기로 보낸다
+    sealed class MouseCapture
     {
         struct Ev { public byte Type; public int A, B; }
 
-        readonly Server server;
+        readonly Func<byte, byte[], bool> send;
+        readonly Func<bool> connected;
+        readonly bool announce; // 켜고 끌 때 상대에게 알릴지 (데스크탑 역할)
         readonly Native.HookProc proc;
         readonly Queue<Ev> queue = new Queue<Ev>();
         readonly AutoResetEvent wake = new AutoResetEvent(false);
@@ -697,9 +831,11 @@ namespace KBShare
 
         public bool Active { get { return active; } }
 
-        public PcMouse(Server server)
+        public MouseCapture(Func<byte, byte[], bool> send, Func<bool> connected, bool announce)
         {
-            this.server = server;
+            this.send = send;
+            this.connected = connected;
+            this.announce = announce;
             proc = Proc; // GC 가 수거하지 않도록 필드로 유지
             Thread t = new Thread(SendLoop);
             t.IsBackground = true;
@@ -710,7 +846,7 @@ namespace KBShare
         public bool Start()
         {
             if (active) return true;
-            if (!server.Connected) return false;
+            if (!connected()) return false;
             hook = Native.SetWindowsHookEx(14, proc, Native.GetModuleHandle(null), 0);
             if (hook == IntPtr.Zero)
             {
@@ -723,8 +859,8 @@ namespace KBShare
             Native.SetCursorPos(r.Left + r.Width / 2, r.Top + r.Height / 2);
             lock (queue) { queue.Clear(); pendDx = 0; pendDy = 0; }
             active = true;
-            server.Send(Msg.PcMouseState, new byte[] { 1 });
-            Log.Write("PC 마우스 -> 맥북 시작");
+            if (announce) send(Msg.PcMouseState, new byte[] { 1 });
+            Log.Write("마우스 보내기 시작");
             return true;
         }
 
@@ -734,8 +870,8 @@ namespace KBShare
             active = false;
             if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
             Native.SetCursorPos(saved.x, saved.y);
-            server.Send(Msg.PcMouseState, new byte[] { 0 });
-            Log.Write("PC 마우스 -> 맥북 종료");
+            if (announce) send(Msg.PcMouseState, new byte[] { 0 });
+            Log.Write("마우스 보내기 종료");
         }
 
         void Enqueue(byte type, int a, int b)
@@ -817,7 +953,7 @@ namespace KBShare
                         int a = Clamp16(e.A), b = Clamp16(e.B);
                         d = new byte[] { (byte)(a >> 8), (byte)a, (byte)(b >> 8), (byte)b };
                     }
-                    server.Send(e.Type, d);
+                    send(e.Type, d);
                 }
             }
         }
@@ -839,17 +975,435 @@ namespace KBShare
         }
     }
 
+    // 노트북 역할: 데스크탑에 접속한다
+    sealed class Client
+    {
+        readonly Config cfg;
+        readonly BlockingCollection<KeyValuePair<byte, byte[]>> outbox = new BlockingCollection<KeyValuePair<byte, byte[]>>();
+        volatile Session current;
+        volatile TcpClient socket;
+        public event Action StateChanged;
+        public event Action<byte, byte[]> Received;
+
+        public Client(Config cfg) { this.cfg = cfg; }
+
+        public bool Connected { get { return current != null; } }
+        public string Peer { get { Session s = current; return s == null ? null : s.Peer; } }
+
+        // 보낼 메시지를 줄에 세운다 (키보드 훅 안에서도 멈추지 않도록 실제 전송은 다른 스레드가 한다)
+        public bool Post(byte type, byte[] data)
+        {
+            if (current == null) return false;
+            outbox.Add(new KeyValuePair<byte, byte[]>(type, data));
+            return true;
+        }
+
+        // 연결 정보가 바뀌었을 때 지금 연결을 끊고 다시 붙는다
+        public void Reconnect()
+        {
+            TcpClient c = socket;
+            if (c != null) try { c.Close(); } catch { }
+        }
+
+        public void Start()
+        {
+            Thread t = new Thread(ConnectLoop);
+            t.IsBackground = true;
+            t.Start();
+            Thread w = new Thread(SendLoop);
+            w.IsBackground = true;
+            w.Start();
+        }
+
+        void Notify()
+        {
+            Action h = StateChanged;
+            if (h != null) h();
+        }
+
+        void SendLoop()
+        {
+            foreach (KeyValuePair<byte, byte[]> item in outbox.GetConsumingEnumerable())
+            {
+                Session s = current;
+                if (s != null) s.Send(item.Key, item.Value);
+            }
+        }
+
+        void ConnectLoop()
+        {
+            int index = 0;
+            while (true)
+            {
+                if (!cfg.Paired) { Thread.Sleep(1000); continue; }
+                List<string> hosts = cfg.PeerHosts;
+                string host = hosts[index++ % hosts.Count];
+                try { Run(host); }
+                catch (Exception e) { Log.Write("데스크탑 연결 실패: " + host + " (" + e.Message + ")"); }
+                Thread.Sleep(1000);
+            }
+        }
+
+        void Run(string host)
+        {
+            TcpClient c = new TcpClient();
+            socket = c;
+            bool authed = false;
+            System.Threading.Timer ping = null;
+            try
+            {
+                IAsyncResult ar = c.BeginConnect(host, cfg.PeerPort, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(3000)) throw new Exception("응답 없음");
+                c.EndConnect(ar);
+                c.NoDelay = true;
+                c.ReceiveTimeout = 5000;
+                c.SendTimeout = 3000;
+                NetworkStream s = c.GetStream();
+
+                byte[] hello = new byte[20];
+                hello[0] = (byte)'K'; hello[1] = (byte)'B'; hello[2] = (byte)'S'; hello[3] = (byte)'2';
+                byte[] cn = new byte[16];
+                using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(cn);
+                Buffer.BlockCopy(cn, 0, hello, 4, 16);
+                s.Write(hello, 0, 20);
+                byte[] sn = Session.ReadExact(s, 16);
+                byte[] nonces = new byte[32];
+                Buffer.BlockCopy(cn, 0, nonces, 0, 16);
+                Buffer.BlockCopy(sn, 0, nonces, 16, 16);
+
+                Session sess = new Session(host, s, cfg.PeerKey, nonces, true);
+                sess.Send(Msg.Ping, new byte[0]);
+                ping = new System.Threading.Timer(delegate(object st) { sess.Send(Msg.Ping, new byte[0]); }, null, 1000, 1000);
+
+                while (true)
+                {
+                    byte[] m = sess.Receive();
+                    if (!authed)
+                    {
+                        // 데스크탑이 같은 키로 서명한 신호를 보냈다 = 서로 확인됨
+                        authed = true;
+                        current = sess;
+                        Log.Write("데스크탑 연결됨: " + host);
+                        Notify();
+                    }
+                    if (m[0] != Msg.Ping)
+                    {
+                        Action<byte, byte[]> h = Received;
+                        if (h != null)
+                        {
+                            byte[] d = new byte[m.Length - 1];
+                            Buffer.BlockCopy(m, 1, d, 0, d.Length);
+                            h(m[0], d);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (ping != null) ping.Dispose();
+                try { c.Close(); } catch { }
+                if (authed)
+                {
+                    current = null;
+                    Log.Write("데스크탑 연결 끊김: " + host);
+                    Notify();
+                }
+            }
+        }
+    }
+
+    // 노트북 역할: 키보드를 가로채 데스크탑으로 보내고, 전환 단축키를 처리한다.
+    // 기능 번호: 0 키보드 -> 데스크탑, 1 트랙패드 -> 데스크탑, 2 데스크탑 마우스 -> 노트북
+    sealed class LaptopInput
+    {
+        readonly Config cfg;
+        readonly Client client;
+        readonly MouseCapture capture;
+        readonly Native.HookProc proc;
+        IntPtr hook = IntPtr.Zero;
+
+        public bool KbRemote;
+        public volatile bool PcMouse;
+        public int Recording = -1; // 설정 창에서 단축키 입력을 기다리는 기능 번호
+        public event Action Changed;
+
+        readonly HashSet<uint> modsDown = new HashSet<uint>();
+        readonly HashSet<uint> remoteDown = new HashSet<uint>(); // 데스크탑으로 '누름'을 보낸 키
+        readonly HashSet<uint> swallowed = new HashSet<uint>();
+        uint tapVk, lastTapVk;
+        int tapAt, lastTapAt;
+
+        public LaptopInput(Config cfg, Client client)
+        {
+            this.cfg = cfg;
+            this.client = client;
+            capture = new MouseCapture(client.Post, delegate { return client.Connected; }, false);
+            proc = KeyProc; // GC 가 수거하지 않도록 필드로 유지
+        }
+
+        public bool PtrRemote { get { return capture.Active; } }
+
+        public void Install()
+        {
+            hook = Native.SetWindowsHookEx(13, proc, Native.GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero) Log.Write("키보드 훅 설치 실패. 오류 " + Marshal.GetLastWin32Error());
+        }
+
+        public void Uninstall()
+        {
+            capture.Stop();
+            if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+        }
+
+        void Raise()
+        {
+            Action h = Changed;
+            if (h != null) h();
+        }
+
+        void SendState()
+        {
+            client.Post(Msg.MacState, new byte[] { (byte)((KbRemote ? 1 : 0) | (capture.Active ? 2 : 0)) });
+        }
+
+        public void SetKeyboard(bool on)
+        {
+            if (on == KbRemote) return;
+            if (on && !client.Connected) { System.Media.SystemSounds.Beep.Play(); return; }
+            KbRemote = on;
+            Log.Write(on ? "키보드 -> 데스크탑" : "키보드 -> 노트북");
+            if (!on)
+            {
+                remoteDown.Clear();
+                client.Post(Msg.ReleaseAll, new byte[0]);
+            }
+            SendState();
+            if (cfg.LinkPointer) SetPointer(on);
+            Raise();
+        }
+
+        public void SetPointer(bool on)
+        {
+            if (on == capture.Active) return;
+            if (on)
+            {
+                if (PcMouse) client.Post(Msg.PcMouseRequest, new byte[] { 0 });
+                if (!capture.Start()) { System.Media.SystemSounds.Beep.Play(); return; }
+            }
+            else capture.Stop();
+            SendState();
+            Raise();
+        }
+
+        public void Fire(int action)
+        {
+            if (action == 0) SetKeyboard(!KbRemote);
+            else if (action == 1) SetPointer(!capture.Active);
+            else if (!client.Connected) System.Media.SystemSounds.Beep.Play();
+            else client.Post(Msg.PcMouseRequest, new byte[] { 2 }); // 데스크탑이 켜고 끈 뒤 결과를 알려 준다
+        }
+
+        public void SetHotkey(int action, Hotkey h)
+        {
+            if (h.Kind != 0)
+                for (int i = 0; i < cfg.LaptopHotkeys.Length; i++)
+                    if (i != action && cfg.LaptopHotkeys[i].Same(h)) cfg.LaptopHotkeys[i] = new Hotkey(0, 0, 0);
+            cfg.LaptopHotkeys[action] = h;
+            try { cfg.Save(); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+            Raise();
+        }
+
+        // 데스크탑이 '마우스를 보내기 시작/중지했다'고 알려 왔을 때 (UI 스레드)
+        public void SetPcMouse(bool on)
+        {
+            if (on == PcMouse) return;
+            if (on && capture.Active) SetPointer(false);
+            PcMouse = on;
+            if (!on) Injector.ReleaseButtons();
+            Log.Write(on ? "데스크탑 마우스 -> 노트북 시작" : "데스크탑 마우스 -> 노트북 종료");
+            Raise();
+        }
+
+        // 데스크탑 마우스 입력을 이 노트북에 넣는다 (수신 스레드에서 바로 호출)
+        public void InjectMouse(byte type, byte[] d)
+        {
+            if (!PcMouse) return;
+            if (type == Msg.MouseMove && d.Length >= 4) Injector.MouseMove(S16(d, 0), S16(d, 2));
+            else if (type == Msg.MouseButton && d.Length >= 2) Injector.MouseButton(d[0], d[1] != 0);
+            else if (type == Msg.Scroll && d.Length >= 4) Injector.Scroll(S16(d, 0), S16(d, 2));
+        }
+
+        static int S16(byte[] m, int off) { return (short)((m[off] << 8) | m[off + 1]); }
+
+        // 연결이 끊기면 모든 입력을 이 노트북으로 되돌린다 (UI 스레드)
+        public void OnDisconnected()
+        {
+            KbRemote = false;
+            remoteDown.Clear();
+            capture.Stop();
+            if (PcMouse) { PcMouse = false; Injector.ReleaseButtons(); }
+            Raise();
+        }
+
+        static bool IsModifier(uint vk)
+        {
+            return (vk >= 0xA0 && vk <= 0xA5) || vk == 0x5B || vk == 0x5C;
+        }
+
+        uint CurrentMods()
+        {
+            uint m = 0;
+            if (modsDown.Contains(0xA4) || modsDown.Contains(0xA5)) m |= 1;
+            if (modsDown.Contains(0xA2) || modsDown.Contains(0xA3)) m |= 2;
+            if (modsDown.Contains(0xA0) || modsDown.Contains(0xA1)) m |= 4;
+            if (modsDown.Contains(0x5B) || modsDown.Contains(0x5C)) m |= 8;
+            return m;
+        }
+
+        void SendRaw(uint vk, uint scan, bool ext, bool down)
+        {
+            int code;
+            // 한/영·한자 키와 스캔코드가 없는 키는 가상키로, 나머지는 스캔코드로 보낸다
+            if (vk == 0x15 || vk == 0x19 || (scan & 0xFF) == 0) code = KeyMap.Vk | (int)(vk & 0xFF);
+            else code = (int)(scan & 0xFF) | (ext ? KeyMap.Ext : 0);
+            client.Post(Msg.RawKey, new byte[] { (byte)(code >> 8), (byte)code, (byte)(down ? 1 : 0) });
+        }
+
+        void ResetTaps() { tapVk = 0; lastTapVk = 0; }
+
+        IntPtr KeyProc(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                Native.KBDLLHOOKSTRUCT k = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
+                if ((k.flags & 0x10) == 0) // 프로그램이 넣은 입력은 건드리지 않는다
+                {
+                    bool swallow;
+                    try { swallow = HandleKey(k.vkCode, k.scanCode, (k.flags & 1) != 0, (k.flags & 0x80) == 0); }
+                    catch (Exception e) { Log.Write("키 처리 오류: " + e.Message); swallow = false; }
+                    if (swallow) return (IntPtr)1;
+                }
+            }
+            return Native.CallNextHookEx(hook, code, wParam, lParam);
+        }
+
+        // true 를 돌려주면 이 노트북에는 입력되지 않는다.
+        // 이 노트북에서 눌린 채 전환된 키의 '뗌'은 그대로 통과시킨다 (그러지 않으면 키가 눌린 채로 남는다).
+        bool HandleKey(uint vk, uint scan, bool ext, bool down)
+        {
+            int now = Environment.TickCount;
+
+            if (IsModifier(vk))
+            {
+                bool wasDown = modsDown.Contains(vk);
+                if (down) modsDown.Add(vk); else modsDown.Remove(vk);
+
+                bool swallow = false;
+                if (KbRemote)
+                {
+                    if (down) { remoteDown.Add(vk); SendRaw(vk, scan, ext, true); swallow = true; }
+                    else if (remoteDown.Remove(vk)) { SendRaw(vk, scan, ext, false); swallow = true; }
+                }
+
+                // 수정 키 하나를 빠르게 두 번 누르는 단축키
+                if (down)
+                {
+                    if (!wasDown)
+                    {
+                        if (modsDown.Count == 1) { tapVk = vk; tapAt = now; }
+                        else ResetTaps();
+                    }
+                }
+                else if (tapVk == vk && now - tapAt < 300)
+                {
+                    tapVk = 0;
+                    if (lastTapVk == vk && now - lastTapAt < 450)
+                    {
+                        lastTapVk = 0;
+                        Hotkey h = new Hotkey(1, vk, 0);
+                        if (Recording >= 0)
+                        {
+                            int target = Recording;
+                            Recording = -1;
+                            SetHotkey(target, h);
+                        }
+                        else
+                        {
+                            for (int i = 0; i < cfg.LaptopHotkeys.Length; i++)
+                                if (cfg.LaptopHotkeys[i].Same(h)) Fire(i);
+                        }
+                    }
+                    else { lastTapVk = vk; lastTapAt = now; }
+                }
+                else ResetTaps();
+                return swallow;
+            }
+
+            ResetTaps();
+            if (!down)
+            {
+                if (swallowed.Remove(vk)) return true;
+                if (remoteDown.Remove(vk)) { SendRaw(vk, scan, ext, false); return true; }
+                return false;
+            }
+
+            if (swallowed.Contains(vk)) return true; // 단축키로 쓴 키의 자동 반복
+            uint mods = CurrentMods();
+            bool functionKey = vk >= 0x70 && vk <= 0x87;
+
+            if (Recording >= 0)
+            {
+                if (vk == 0x1B) { Recording = -1; Raise(); }
+                else if (mods != 0 || functionKey)
+                {
+                    int target = Recording;
+                    Recording = -1;
+                    SetHotkey(target, new Hotkey(2, vk, mods));
+                }
+                else System.Media.SystemSounds.Beep.Play(); // 글자 키 하나만으로는 단축키를 만들지 않는다
+                swallowed.Add(vk);
+                return true;
+            }
+
+            if (mods != 0 || functionKey)
+            {
+                bool fired = false;
+                for (int i = 0; i < cfg.LaptopHotkeys.Length; i++)
+                {
+                    Hotkey h = cfg.LaptopHotkeys[i];
+                    if (h.Kind == 2 && h.Vk == vk && h.Mods == mods) { Fire(i); fired = true; }
+                }
+                if (fired) { swallowed.Add(vk); return true; }
+            }
+
+            if (!KbRemote) return false;
+            remoteDown.Add(vk);
+            SendRaw(vk, scan, ext, true);
+            return true;
+        }
+    }
+
     sealed class SettingsForm : Form
     {
+        static readonly string[] ActionNames = { "키보드 → 데스크탑", "트랙패드 → 데스크탑", "데스크탑 마우스 → 노트북" };
+
         readonly TrayApp app;
         readonly Label status = new Label();
+        readonly RadioButton roleDesktop = new RadioButton();
+        readonly RadioButton roleLaptop = new RadioButton();
         readonly TextBox hotkey = new TextBox();
         readonly CheckBox auto = new CheckBox();
         readonly Label copied = new Label();
+        readonly Label peer = new Label();
+        readonly Label pasteResult = new Label();
+        readonly Label[] hkLabels = new Label[3];
+        readonly Button[] hkButtons = new Button[3];
+        readonly CheckBox link = new CheckBox();
 
         public SettingsForm(TrayApp app)
         {
             this.app = app;
+            bool laptop = app.Config.IsLaptop;
             SuspendLayout();
             Text = "KBShare 설정";
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -862,69 +1416,157 @@ namespace KBShare
             status.Font = new Font(Font, FontStyle.Bold);
             Controls.Add(status);
 
-            GroupBox pair = new GroupBox();
-            pair.Text = "맥북 연결";
-            pair.SetBounds(16, 44, 428, 108);
-            Label pairHelp = new Label();
-            pairHelp.Text = "연결 코드를 복사해 맥북으로 보낸 뒤, 맥북 KBShare 설정에서\r\n'클립보드에서 연결 코드 붙여넣기'를 누르세요.\r\n코드에 암호화 키가 들어 있으니 다른 사람과 공유하지 마세요.";
-            pairHelp.SetBounds(12, 22, 404, 50);
-            Button copy = new Button();
-            copy.Text = "연결 코드 복사";
-            copy.SetBounds(12, 74, 130, 26);
-            copy.Click += delegate
-            {
-                Clipboard.SetText(app.Config.PairingCode());
-                copied.Text = "복사했습니다";
-            };
-            copied.SetBounds(152, 79, 200, 20);
-            pair.Controls.Add(pairHelp);
-            pair.Controls.Add(copy);
-            pair.Controls.Add(copied);
-            Controls.Add(pair);
+            GroupBox role = new GroupBox();
+            role.Text = "이 PC 의 역할";
+            role.SetBounds(16, 44, 428, 76);
+            roleDesktop.Text = "데스크탑 — 노트북의 키보드·트랙패드 입력을 받습니다";
+            roleDesktop.SetBounds(12, 22, 404, 22);
+            roleLaptop.Text = "노트북 — 이 PC 의 키보드·트랙패드를 데스크탑에 빌려줍니다";
+            roleLaptop.SetBounds(12, 46, 404, 22);
+            roleDesktop.Checked = !laptop;
+            roleLaptop.Checked = laptop;
+            roleDesktop.Click += delegate { OnRoleClicked(); };
+            roleLaptop.Click += delegate { OnRoleClicked(); };
+            role.Controls.Add(roleDesktop);
+            role.Controls.Add(roleLaptop);
+            Controls.Add(role);
 
-            GroupBox mouse = new GroupBox();
-            mouse.Text = "PC 마우스로 맥북 조작";
-            mouse.SetBounds(16, 160, 428, 104);
-            Label hkLabel = new Label();
-            hkLabel.Text = "전환 단축키";
-            hkLabel.SetBounds(12, 27, 80, 20);
-            hotkey.SetBounds(96, 24, 170, 23);
-            hotkey.ReadOnly = true;
-            hotkey.BackColor = SystemColors.Window;
-            hotkey.KeyDown += OnHotkeyKeyDown;
-            Button clear = new Button();
-            clear.Text = "지우기";
-            clear.SetBounds(276, 23, 70, 26);
-            clear.Click += delegate { app.SetPcMouseHotkey(0, 0); ShowHotkey(); };
-            Label hkHelp = new Label();
-            hkHelp.Text = "칸을 클릭하고 원하는 조합을 누르세요 (예: Ctrl+Alt+M).\r\n켜면 이 PC 의 마우스가 맥북을 조작하고, 다시 누르면 돌아옵니다.";
-            hkHelp.SetBounds(12, 56, 404, 40);
-            mouse.Controls.Add(hkLabel);
-            mouse.Controls.Add(hotkey);
-            mouse.Controls.Add(clear);
-            mouse.Controls.Add(hkHelp);
-            Controls.Add(mouse);
+            int y = 128;
+            if (!laptop)
+            {
+                GroupBox pair = new GroupBox();
+                pair.Text = "노트북 연결";
+                pair.SetBounds(16, y, 428, 108);
+                Label pairHelp = new Label();
+                pairHelp.Text = "연결 코드를 복사해 노트북으로 보낸 뒤, 노트북의 KBShare 설정에서\r\n'클립보드에서 연결 코드 붙여넣기'를 누르세요.\r\n코드에 암호화 키가 들어 있으니 다른 사람과 공유하지 마세요.";
+                pairHelp.SetBounds(12, 22, 404, 50);
+                Button copy = new Button();
+                copy.Text = "연결 코드 복사";
+                copy.SetBounds(12, 74, 130, 26);
+                copy.Click += delegate
+                {
+                    Clipboard.SetText(app.Config.PairingCode());
+                    copied.Text = "복사했습니다";
+                };
+                copied.SetBounds(152, 79, 200, 20);
+                pair.Controls.Add(pairHelp);
+                pair.Controls.Add(copy);
+                pair.Controls.Add(copied);
+                Controls.Add(pair);
+                y += 116;
+
+                GroupBox mouse = new GroupBox();
+                mouse.Text = "이 PC 의 마우스로 노트북 조작";
+                mouse.SetBounds(16, y, 428, 104);
+                Label hkLabel = new Label();
+                hkLabel.Text = "전환 단축키";
+                hkLabel.SetBounds(12, 27, 80, 20);
+                hotkey.SetBounds(96, 24, 170, 23);
+                hotkey.ReadOnly = true;
+                hotkey.BackColor = SystemColors.Window;
+                hotkey.KeyDown += OnHotkeyKeyDown;
+                Button clear = new Button();
+                clear.Text = "지우기";
+                clear.SetBounds(276, 23, 70, 26);
+                clear.Click += delegate { app.SetPcMouseHotkey(0, 0); RefreshAll(); };
+                Label hkHelp = new Label();
+                hkHelp.Text = "칸을 클릭하고 원하는 조합을 누르세요 (예: Ctrl+Alt+M).\r\n켜면 이 PC 의 마우스가 노트북을 조작하고, 다시 누르면 돌아옵니다.";
+                hkHelp.SetBounds(12, 56, 404, 40);
+                mouse.Controls.Add(hkLabel);
+                mouse.Controls.Add(hotkey);
+                mouse.Controls.Add(clear);
+                mouse.Controls.Add(hkHelp);
+                Controls.Add(mouse);
+                y += 112;
+            }
+            else
+            {
+                GroupBox conn = new GroupBox();
+                conn.Text = "데스크탑 연결";
+                conn.SetBounds(16, y, 428, 104);
+                peer.SetBounds(12, 22, 404, 20);
+                Button paste = new Button();
+                paste.Text = "클립보드에서 연결 코드 붙여넣기";
+                paste.SetBounds(12, 46, 220, 26);
+                paste.Click += delegate
+                {
+                    string text = "";
+                    try { text = Clipboard.GetText(); } catch { }
+                    if (app.Config.ApplyPairingCode(text)) { pasteResult.Text = "적용했습니다"; app.Reconnect(); }
+                    else pasteResult.Text = "연결 코드가 아닙니다";
+                    RefreshAll();
+                };
+                pasteResult.SetBounds(242, 51, 174, 20);
+                Label connHelp = new Label();
+                connHelp.Text = "데스크탑의 KBShare 설정에서 '연결 코드 복사'로 복사한 코드를 가져오세요.";
+                connHelp.ForeColor = SystemColors.GrayText;
+                connHelp.SetBounds(12, 78, 404, 20);
+                conn.Controls.Add(peer);
+                conn.Controls.Add(paste);
+                conn.Controls.Add(pasteResult);
+                conn.Controls.Add(connHelp);
+                Controls.Add(conn);
+                y += 112;
+
+                GroupBox keys = new GroupBox();
+                keys.Text = "전환 단축키";
+                keys.SetBounds(16, y, 428, 158);
+                for (int i = 0; i < 3; i++)
+                {
+                    int idx = i;
+                    Label name = new Label();
+                    name.Text = ActionNames[i];
+                    name.SetBounds(12, 26 + i * 30, 150, 20);
+                    hkLabels[i] = new Label();
+                    hkLabels[i].SetBounds(164, 26 + i * 30, 126, 20);
+                    hkButtons[i] = new Button();
+                    hkButtons[i].Text = "변경";
+                    hkButtons[i].SetBounds(292, 22 + i * 30, 58, 26);
+                    hkButtons[i].Click += delegate { app.ToggleRecording(idx); };
+                    Button clear = new Button();
+                    clear.Text = "지우기";
+                    clear.SetBounds(354, 22 + i * 30, 62, 26);
+                    clear.Click += delegate { app.ClearLaptopHotkey(idx); };
+                    keys.Controls.Add(name);
+                    keys.Controls.Add(hkLabels[i]);
+                    keys.Controls.Add(hkButtons[i]);
+                    keys.Controls.Add(clear);
+                }
+                Label keysHelp = new Label();
+                keysHelp.Text = "'변경'을 누른 뒤 조합(예: Ctrl+Alt+M)을 누르거나, Ctrl·Alt·Shift 중 하나를\r\n빠르게 두 번 누르세요. Esc 로 취소합니다.";
+                keysHelp.ForeColor = SystemColors.GrayText;
+                keysHelp.SetBounds(12, 116, 404, 36);
+                keys.Controls.Add(keysHelp);
+                Controls.Add(keys);
+                y += 166;
+
+                link.Text = "키보드를 전환할 때 트랙패드도 함께 전환";
+                link.SetBounds(18, y, 400, 22);
+                link.Click += delegate
+                {
+                    app.Config.LinkPointer = link.Checked;
+                    try { app.Config.Save(); } catch { }
+                };
+                Controls.Add(link);
+                y += 28;
+            }
 
             auto.Text = "Windows 시작 시 자동 실행";
-            auto.SetBounds(18, 274, 300, 22);
+            auto.SetBounds(18, y, 300, 22);
             auto.Click += delegate { app.SetAutoStart(auto.Checked); };
             Controls.Add(auto);
-
-            Label note = new Label();
-            note.Text = "키보드 전환과 트랙패드 공유, 그 단축키는 맥북 앱의 설정에서 바꿉니다.";
-            note.ForeColor = SystemColors.GrayText;
-            note.SetBounds(16, 302, 428, 20);
-            Controls.Add(note);
+            y += 30;
 
             Button close = new Button();
             close.Text = "닫기";
-            close.SetBounds(364, 330, 80, 28);
+            close.SetBounds(364, y, 80, 28);
             close.Click += delegate { Close(); };
             Controls.Add(close);
+            y += 40;
 
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(460, 372);
+            ClientSize = new Size(460, y);
             ResumeLayout(false);
             PerformLayout();
         }
@@ -933,16 +1575,50 @@ namespace KBShare
         {
             base.OnShown(e);
             copied.Text = "";
-            ShowHotkey();
+            pasteResult.Text = "";
             auto.Checked = TrayApp.AutoStartEnabled();
-            status.Text = app.StatusText;
+            RefreshAll();
         }
 
-        public void SetStatus(string text) { status.Text = text; }
-
-        void ShowHotkey()
+        protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            hotkey.Text = TrayApp.HotkeyText(app.Config.PmHotkeyMods, app.Config.PmHotkeyVk);
+            app.CancelRecording();
+            base.OnFormClosed(e);
+        }
+
+        public void RefreshAll()
+        {
+            Config c = app.Config;
+            status.Text = app.StatusText;
+            if (!c.IsLaptop)
+            {
+                hotkey.Text = TrayApp.HotkeyText(c.PmHotkeyMods, c.PmHotkeyVk);
+                return;
+            }
+            peer.Text = c.Paired ? "데스크탑 주소: " + string.Join(", ", c.PeerHosts.ToArray()) : "아직 데스크탑과 연결하지 않았습니다.";
+            link.Checked = c.LinkPointer;
+            for (int i = 0; i < 3; i++)
+            {
+                bool rec = app.RecordingAction == i;
+                hkLabels[i].Text = rec ? "입력 대기 중…" : c.LaptopHotkeys[i].Text;
+                hkButtons[i].Text = rec ? "취소" : "변경";
+            }
+        }
+
+        void OnRoleClicked()
+        {
+            bool wantLaptop = roleLaptop.Checked;
+            if (wantLaptop == app.Config.IsLaptop) return;
+            DialogResult r = MessageBox.Show(this,
+                "역할을 바꾸면 KBShare 가 다시 시작됩니다. 계속할까요?", "KBShare",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+            if (r != DialogResult.OK)
+            {
+                roleDesktop.Checked = !app.Config.IsLaptop;
+                roleLaptop.Checked = app.Config.IsLaptop;
+                return;
+            }
+            app.ChangeRole(wantLaptop ? "laptop" : "desktop");
         }
 
         void OnHotkeyKeyDown(object sender, KeyEventArgs e)
@@ -956,7 +1632,7 @@ namespace KBShare
             if (mods == 0 && !functionKey) return; // 글자 키 하나만으로는 단축키를 만들지 않는다
             if (!app.SetPcMouseHotkey(mods, (uint)k))
                 MessageBox.Show(this, "다른 프로그램이 이미 쓰는 단축키입니다. 다른 조합을 눌러 주세요.", "KBShare");
-            ShowHotkey();
+            RefreshAll();
         }
     }
 
@@ -970,11 +1646,17 @@ namespace KBShare
 
         readonly NotifyIcon tray = new NotifyIcon();
         readonly MessageWindow ui = new MessageWindow();
-        readonly Server server;
-        readonly PcMouse pcMouse;
         readonly string dir;
         readonly MenuItem stateItem = new MenuItem("대기 중");
-        readonly MenuItem pmItem = new MenuItem("PC 마우스로 맥북 조작");
+        readonly MenuItem[] toggleItems;
+
+        // 데스크탑 역할
+        readonly Server server;
+        readonly MouseCapture pcMouse;
+        // 노트북 역할
+        readonly Client client;
+        readonly LaptopInput laptop;
+
         SettingsForm settings;
         IntPtr iconHandle = IntPtr.Zero;
         bool hotkeyRegistered;
@@ -986,38 +1668,104 @@ namespace KBShare
             IntPtr force = ui.Handle; // UI 스레드로 호출을 넘기고 단축키를 받기 위한 핸들 생성
 
             stateItem.Enabled = false;
-            pmItem.Click += delegate { SetPcMouse(2); };
+            List<MenuItem> items = new List<MenuItem>();
+            items.Add(stateItem);
+            items.Add(new MenuItem("-"));
+            if (cfg.IsLaptop)
+            {
+                string[] names = { "키보드 → 데스크탑", "트랙패드 → 데스크탑", "데스크탑 마우스 → 노트북" };
+                toggleItems = new MenuItem[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    int idx = i;
+                    toggleItems[i] = new MenuItem(names[i]);
+                    toggleItems[i].Click += delegate { laptop.Fire(idx); };
+                    items.Add(toggleItems[i]);
+                }
+            }
+            else
+            {
+                toggleItems = new MenuItem[] { new MenuItem("이 PC 의 마우스로 노트북 조작") };
+                toggleItems[0].Click += delegate { SetPcMouse(2); };
+                items.Add(toggleItems[0]);
+            }
+            items.Add(new MenuItem("-"));
             MenuItem open = new MenuItem("설정...");
             open.Click += delegate { ShowSettings(); };
             MenuItem folder = new MenuItem("설정 폴더 열기");
             folder.Click += delegate { Process.Start(dir); };
             MenuItem quit = new MenuItem("종료");
             quit.Click += delegate { Quit(); };
-            tray.ContextMenu = new ContextMenu(new MenuItem[] { stateItem, new MenuItem("-"), pmItem, new MenuItem("-"), open, folder, new MenuItem("-"), quit });
+            items.Add(open);
+            items.Add(folder);
+            items.Add(new MenuItem("-"));
+            items.Add(quit);
+            tray.ContextMenu = new ContextMenu(items.ToArray());
             tray.DoubleClick += delegate { ShowSettings(); };
             tray.Visible = true;
 
-            server = new Server(cfg);
-            pcMouse = new PcMouse(server);
-            server.StateChanged += delegate
+            if (cfg.IsLaptop)
             {
-                try { ui.BeginInvoke((MethodInvoker)OnServerState); } catch { }
-            };
-            server.PcMouseRequested += delegate(int mode)
+                client = new Client(cfg);
+                laptop = new LaptopInput(cfg, client);
+                laptop.Changed += delegate { Refresh(); };
+                client.StateChanged += delegate
+                {
+                    try { ui.BeginInvoke((MethodInvoker)delegate { if (!client.Connected) laptop.OnDisconnected(); Refresh(); }); } catch { }
+                };
+                client.Received += delegate(byte type, byte[] d)
+                {
+                    if (type == Msg.PcMouseState)
+                    {
+                        bool on = d.Length > 0 && d[0] != 0;
+                        try { ui.BeginInvoke((MethodInvoker)delegate { laptop.SetPcMouse(on); }); } catch { }
+                    }
+                    else laptop.InjectMouse(type, d);
+                };
+                laptop.Install();
+                Refresh();
+                client.Start();
+                if (!cfg.Paired) ShowSettings();
+            }
+            else
             {
-                try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(mode); }); } catch { }
-            };
-            ui.Hotkey += delegate { SetPcMouse(2); };
-            RegisterHotkey();
-            Refresh();
-            server.Start();
+                server = new Server(cfg);
+                pcMouse = new MouseCapture(server.Send, delegate { return server.Connected; }, true);
+                server.StateChanged += delegate
+                {
+                    try { ui.BeginInvoke((MethodInvoker)OnServerState); } catch { }
+                };
+                server.PcMouseRequested += delegate(int mode)
+                {
+                    try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(mode); }); } catch { }
+                };
+                ui.Hotkey += delegate { SetPcMouse(2); };
+                RegisterHotkey();
+                Refresh();
+                server.Start();
+            }
         }
 
         void Quit()
         {
-            pcMouse.Stop();
-            tray.Visible = false;
+            Cleanup();
             Application.Exit();
+        }
+
+        void Cleanup()
+        {
+            if (pcMouse != null) pcMouse.Stop();
+            if (laptop != null) laptop.Uninstall();
+            tray.Visible = false;
+        }
+
+        public void ChangeRole(string role)
+        {
+            Config.Role = role;
+            try { Config.Save(); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+            Cleanup();
+            Program.ReleaseInstance();
+            Application.Restart();
         }
 
         void ShowSettings()
@@ -1027,9 +1775,37 @@ namespace KBShare
             settings.Activate();
         }
 
+        // ---- 노트북 역할에서 설정 창이 쓰는 것들
+        public int RecordingAction { get { return laptop == null ? -1 : laptop.Recording; } }
+
+        public void ToggleRecording(int action)
+        {
+            if (laptop == null) return;
+            laptop.Recording = laptop.Recording == action ? -1 : action;
+            Refresh();
+        }
+
+        public void CancelRecording()
+        {
+            if (laptop != null) laptop.Recording = -1;
+        }
+
+        public void ClearLaptopHotkey(int action)
+        {
+            if (laptop == null) return;
+            laptop.Recording = -1;
+            laptop.SetHotkey(action, new Hotkey(0, 0, 0));
+        }
+
+        public void Reconnect()
+        {
+            if (client != null) client.Reconnect();
+        }
+
+        // ---- 데스크탑 역할
         void OnServerState()
         {
-            if (!server.Connected && pcMouse.Active) pcMouse.Stop(); // 연결이 끊기면 마우스를 PC 로 되돌린다
+            if (!server.Connected && pcMouse.Active) pcMouse.Stop(); // 연결이 끊기면 마우스를 이 PC 로 되돌린다
             Refresh();
         }
 
@@ -1058,6 +1834,7 @@ namespace KBShare
                 return false;
             }
             try { Config.Save(); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+            Refresh();
             return true;
         }
 
@@ -1084,23 +1861,51 @@ namespace KBShare
         void Refresh()
         {
             string text;
+            Color gray = Color.FromArgb(130, 130, 130), blue = Color.FromArgb(50, 120, 220),
+                green = Color.FromArgb(40, 170, 80), orange = Color.FromArgb(230, 140, 30);
             Color color;
-            int mac = server.MacState;
-            if (server.Error != null) { text = server.Error; color = Color.FromArgb(200, 60, 60); }
-            else if (pcMouse.Active) { text = "PC 마우스로 맥북 조작 중"; color = Color.FromArgb(230, 140, 30); }
-            else if (mac == 3) { text = "맥북 키보드·트랙패드 사용 중"; color = Color.FromArgb(40, 170, 80); }
-            else if (mac == 1) { text = "맥북 키보드 사용 중"; color = Color.FromArgb(40, 170, 80); }
-            else if (mac == 2) { text = "맥북 트랙패드 사용 중"; color = Color.FromArgb(40, 170, 80); }
-            else if (server.Connected) { text = "맥북 연결됨 (" + server.Peer + ")"; color = Color.FromArgb(50, 120, 220); }
-            else { text = "맥북 연결 대기 중 (포트 " + Config.Port + ")"; color = Color.FromArgb(130, 130, 130); }
+
+            if (Config.IsLaptop)
+            {
+                bool[] on = { laptop.KbRemote, laptop.PtrRemote, laptop.PcMouse };
+                if (!Config.Paired) { text = "데스크탑과 연결되지 않음 — 설정에서 연결 코드를 넣어 주세요"; color = gray; }
+                else if (!client.Connected) { text = "데스크탑을 찾는 중…"; color = gray; }
+                else
+                {
+                    List<string> parts = new List<string>();
+                    if (on[0]) parts.Add("키보드 → 데스크탑");
+                    if (on[1]) parts.Add("트랙패드 → 데스크탑");
+                    if (on[2]) parts.Add("데스크탑 마우스 → 노트북");
+                    text = parts.Count == 0 ? "데스크탑 연결됨" : string.Join(", ", parts.ToArray());
+                    color = on[2] ? orange : (on[0] || on[1]) ? green : blue;
+                }
+                string[] names = { "키보드 → 데스크탑", "트랙패드 → 데스크탑", "데스크탑 마우스 → 노트북" };
+                for (int i = 0; i < 3; i++)
+                {
+                    toggleItems[i].Checked = on[i];
+                    Hotkey h = Config.LaptopHotkeys[i];
+                    toggleItems[i].Text = names[i] + (h.Kind != 0 ? "\t" + h.Text : "");
+                }
+            }
+            else
+            {
+                int remote = server.MacState;
+                if (server.Error != null) { text = server.Error; color = Color.FromArgb(200, 60, 60); }
+                else if (pcMouse.Active) { text = "이 PC 의 마우스로 노트북 조작 중"; color = orange; }
+                else if (remote == 3) { text = "노트북 키보드·트랙패드 사용 중"; color = green; }
+                else if (remote == 1) { text = "노트북 키보드 사용 중"; color = green; }
+                else if (remote == 2) { text = "노트북 트랙패드 사용 중"; color = green; }
+                else if (server.Connected) { text = "노트북 연결됨 (" + server.Peer + ")"; color = blue; }
+                else { text = "노트북 연결 대기 중 (포트 " + Config.Port + ")"; color = gray; }
+                toggleItems[0].Checked = pcMouse.Active;
+                toggleItems[0].Text = "이 PC 의 마우스로 노트북 조작" + (Config.PmHotkeyVk != 0 ? "\t" + HotkeyText(Config.PmHotkeyMods, Config.PmHotkeyVk) : "");
+            }
 
             StatusText = text;
             stateItem.Text = text;
-            pmItem.Checked = pcMouse.Active;
-            pmItem.Text = "PC 마우스로 맥북 조작" + (Config.PmHotkeyVk != 0 ? "\t" + HotkeyText(Config.PmHotkeyMods, Config.PmHotkeyVk) : "");
             string tip = "KBShare - " + text;
             tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
-            if (settings != null && !settings.IsDisposed) settings.SetStatus(text);
+            if (settings != null && !settings.IsDisposed) settings.RefreshAll();
 
             using (Bitmap bmp = new Bitmap(32, 32))
             {
@@ -1152,23 +1957,39 @@ namespace KBShare
 
     static class Program
     {
-        [STAThread]
-        static void Main()
+        static Mutex instance;
+
+        // 역할을 바꿔 다시 시작할 때, 새 프로세스가 '이미 실행 중'으로 막히지 않게 먼저 놓아 준다
+        public static void ReleaseInstance()
         {
+            if (instance == null) return;
+            try { instance.ReleaseMutex(); } catch { }
+            instance.Dispose();
+            instance = null;
+        }
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            // --config-dir <폴더>: 설정 폴더를 따로 지정 (시험용. 한 PC 에서 두 역할을 동시에 띄울 수 있다)
+            string customDir = null;
+            for (int i = 0; i + 1 < args.Length; i++)
+                if (args[i] == "--config-dir") customDir = Path.GetFullPath(args[i + 1]);
+
             bool first;
-            using (Mutex m = new Mutex(true, "KBShare.SingleInstance", out first))
+            string name = "KBShare.SingleInstance" + (customDir == null ? "" : "." + customDir.ToLowerInvariant().GetHashCode());
+            instance = new Mutex(true, name, out first);
+            if (!first) return;
+            try
             {
-                if (!first) return;
                 Native.SetProcessDPIAware(); // 마우스 좌표를 실제 픽셀 기준으로 받기 위해
 
                 // 실행 파일 옆에 config.json 이 있으면 그 폴더를 쓰고(휴대용), 없으면 사용자 폴더를 쓴다
                 string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
-                string dir = exeDir;
-                if (!File.Exists(Path.Combine(exeDir, "config.json")))
-                {
+                string dir = customDir ?? exeDir;
+                if (customDir == null && !File.Exists(Path.Combine(exeDir, "config.json")))
                     dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KBShare");
-                    Directory.CreateDirectory(dir);
-                }
+                Directory.CreateDirectory(dir);
                 Log.PathName = Path.Combine(dir, "kbshare.log");
                 try
                 {
@@ -1190,6 +2011,10 @@ namespace KBShare
                 KeyMap.Configure(cfg.Modifiers);
                 Application.EnableVisualStyles();
                 Application.Run(new TrayApp(cfg, dir));
+            }
+            finally
+            {
+                ReleaseInstance();
             }
         }
     }
