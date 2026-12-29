@@ -155,6 +155,7 @@ final class Settings {
     ]
     var linkPointer = false     // 키보드 전환 시 트랙패드도 함께
     var pointerSpeed = 1.0
+    var showBadge = true        // 전환되어 있는 동안 화면 구석에 상태 표시
 
     var isPaired: Bool { return !hosts.isEmpty && key.count == 32 }
 
@@ -185,6 +186,7 @@ final class Settings {
             }
         }
         if let b = o["linkPointer"] as? Bool { linkPointer = b }
+        if let b = o["showBadge"] as? Bool { showBadge = b }
         if let s = o["pointerSpeed"] as? Double, s > 0.1, s < 10 { pointerSpeed = s }
     }
 
@@ -195,6 +197,7 @@ final class Settings {
             "key": hexFromData(key),
             "hotkeys": hotkeys.map { $0.toDict() },
             "linkPointer": linkPointer,
+            "showBadge": showBadge,
             "pointerSpeed": pointerSpeed,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
@@ -557,6 +560,58 @@ final class PointerInjector {
 
 // MARK: - 설정 창
 
+// 화면 오른쪽 아래에 떠 있는 작은 상태 표시 (전환되어 있는 동안만 보인다).
+// 클릭이 통과하고, 전체 화면 앱 위에도 보이며, 모니터마다 하나씩 띄운다.
+final class Badge {
+    private var panels: [NSPanel] = []
+    private var shown: String? = nil
+
+    func update(_ text: String?) {
+        let key = text.map { $0 + "|" + NSScreen.screens.map { NSStringFromRect($0.visibleFrame) }.joined() }
+        if key == shown { return }
+        shown = key
+        for p in panels { p.orderOut(nil) }
+        panels.removeAll()
+        guard let text = text else { return }
+
+        for screen in NSScreen.screens {
+            let label = NSTextField(labelWithString: text)
+            label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            label.textColor = .white
+            label.sizeToFit()
+            let h: CGFloat = 38, pad: CGFloat = 6, iconSize: CGFloat = 26
+            let w = pad + iconSize + 7 + label.frame.width + 14
+            let vf = screen.visibleFrame
+            let frame = NSRect(x: vf.maxX - w - 14, y: vf.minY + 14, width: w, height: h)
+            let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.level = .screenSaver
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            panel.alphaValue = 0.85
+
+            let bg = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+            bg.wantsLayer = true
+            bg.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.85).cgColor
+            bg.layer?.cornerRadius = h / 2
+            let icon = NSImageView(frame: NSRect(x: pad, y: (h - iconSize) / 2, width: iconSize, height: iconSize))
+            icon.image = NSApp.applicationIconImage
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            label.setFrameOrigin(NSPoint(x: pad + iconSize + 7, y: (h - label.frame.height) / 2))
+            bg.addSubview(icon)
+            bg.addSubview(label)
+            panel.contentView = bg
+            panel.setFrame(frame, display: true)
+            panel.orderFrontRegardless()
+            panels.append(panel)
+        }
+    }
+}
+
 final class SettingsWindow: NSObject {
     private let window: NSWindow
     private let statusLabel = NSTextField(labelWithString: "")
@@ -737,6 +792,8 @@ final class Controller: NSObject, NSApplicationDelegate {
     let link = Link()
     let injector = PointerInjector()
     var statusItem: NSStatusItem!
+    var badgeItem: NSMenuItem!
+    let badge = Badge()
     var stateItem: NSMenuItem!
     var actionItems: [NSMenuItem] = []
     var settingsWindow: SettingsWindow!
@@ -787,6 +844,9 @@ final class Controller: NSObject, NSApplicationDelegate {
             actionItems.append(item)
         }
         menu.addItem(NSMenuItem.separator())
+        badgeItem = NSMenuItem(title: "전환 중일 때 화면 구석에 표시", action: #selector(toggleBadge), keyEquivalent: "")
+        badgeItem.target = self
+        menu.addItem(badgeItem)
         let open = NSMenuItem(title: "설정…", action: #selector(openSettings), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
@@ -1203,7 +1263,20 @@ final class Controller: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    @objc func toggleBadge() {
+        settings.showBadge.toggle()
+        settings.save()
+        updateUI()
+    }
+
     func updateUI() {
+        var switchedParts: [String] = []
+        if kbRemote { switchedParts.append("키보드 → PC") }
+        if ptrRemote { switchedParts.append("트랙패드 → PC") }
+        if pcMouse { switchedParts.append("PC 마우스 → 맥북") }
+        badgeItem.state = settings.showBadge ? .on : .off
+        badge.update(settings.showBadge && !switchedParts.isEmpty ? switchedParts.joined(separator: ", ") : nil)
+
         var title = kbRemote ? "⌨ PC" : "⌨ Mac"
         if ptrRemote { title += " 🖱→PC" }
         if pcMouse { title += " 🖱←PC" }

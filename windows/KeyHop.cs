@@ -134,6 +134,7 @@ namespace KeyHop
         public int PeerPort = 24900;
         public byte[] PeerKey = new byte[0];
         public bool LinkPointer;
+        public bool ShowBadge = true;      // 전환되어 있는 동안 화면 구석에 상태 표시
         public Hotkey[] LaptopHotkeys =
         {
             new Hotkey(1, 0xA3, 0),   // 키보드 -> 데스크탑: 오른쪽 Ctrl 두 번
@@ -182,6 +183,7 @@ namespace KeyHop
             if (o.ContainsKey("peer_port")) c.PeerPort = Convert.ToInt32(o["peer_port"]);
             if (o.ContainsKey("peer_key")) c.PeerKey = Unhex(Convert.ToString(o["peer_key"]));
             if (o.ContainsKey("link_pointer")) c.LinkPointer = Convert.ToBoolean(o["link_pointer"]);
+            if (o.ContainsKey("show_badge")) c.ShowBadge = Convert.ToBoolean(o["show_badge"]);
             if (o.ContainsKey("peer_hosts"))
             {
                 IList hosts = o["peer_hosts"] as IList;
@@ -222,6 +224,7 @@ namespace KeyHop
             sb.Append("  \"peer_port\": " + PeerPort + ",\r\n");
             sb.Append("  \"peer_key\": \"" + Hex(PeerKey) + "\",\r\n");
             sb.Append("  \"link_pointer\": " + (LinkPointer ? "true" : "false") + ",\r\n");
+            sb.Append("  \"show_badge\": " + (ShowBadge ? "true" : "false") + ",\r\n");
             sb.Append("  \"laptop_hotkeys\": [");
             for (int n = 0; n < LaptopHotkeys.Length; n++)
                 sb.Append((n > 0 ? ", " : "") + "[" + LaptopHotkeys[n].Kind + ", " + LaptopHotkeys[n].Vk + ", " + LaptopHotkeys[n].Mods + "]");
@@ -1035,6 +1038,134 @@ namespace KeyHop
         }
     }
 
+    // 화면 오른쪽 아래에 떠 있는 작은 상태 표시 (전환되어 있는 동안만 보인다).
+    // 클릭이 통과하고 포커스를 가져가지 않으며, 모니터마다 하나씩 띄운다.
+    sealed class BadgeWindow : Form
+    {
+        [StructLayout(LayoutKind.Sequential)] struct PT { public int x, y; }
+        [StructLayout(LayoutKind.Sequential)] struct SZ { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+        [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr dst, ref PT pos, ref SZ size, IntPtr src, ref PT srcPos, int key, ref BLEND blend, int flags);
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
+        public BadgeWindow()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                // LAYERED | TRANSPARENT(클릭 통과) | TOOLWINDOW | NOACTIVATE | TOPMOST
+                cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8000000 | 0x8;
+                return cp;
+            }
+        }
+
+        public void SetImage(Bitmap bmp, int x, int y)
+        {
+            IntPtr screen = GetDC(IntPtr.Zero), mem = CreateCompatibleDC(screen), hbmp = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                hbmp = bmp.GetHbitmap(Color.FromArgb(0));
+                old = SelectObject(mem, hbmp);
+                PT pos = new PT(), src = new PT();
+                pos.x = x; pos.y = y;
+                SZ size = new SZ();
+                size.cx = bmp.Width; size.cy = bmp.Height;
+                BLEND blend = new BLEND();
+                blend.Alpha = 215; blend.Format = 1; // AC_SRC_ALPHA
+                UpdateLayeredWindow(Handle, screen, ref pos, ref size, mem, ref src, 0, ref blend, 2);
+            }
+            finally
+            {
+                if (hbmp != IntPtr.Zero) { SelectObject(mem, old); DeleteObject(hbmp); }
+                DeleteDC(mem);
+                ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+    }
+
+    static class Badge
+    {
+        static readonly List<BadgeWindow> windows = new List<BadgeWindow>();
+        static string shown;
+
+        public static void Hide()
+        {
+            if (shown == null) return;
+            shown = null;
+            foreach (BadgeWindow w in windows) w.Close();
+            windows.Clear();
+        }
+
+        public static void Show(Color color, string text)
+        {
+            Screen[] screens = Screen.AllScreens;
+            string key = color.ToArgb() + "|" + text + "|" + screens.Length;
+            foreach (Screen s in screens) key += "|" + s.WorkingArea;
+            if (key == shown) return;
+            Hide();
+            shown = key;
+
+            using (Bitmap bmp = Draw(color, text))
+            {
+                foreach (Screen s in screens)
+                {
+                    BadgeWindow w = new BadgeWindow();
+                    w.Show();
+                    w.SetImage(bmp, s.WorkingArea.Right - bmp.Width - 14, s.WorkingArea.Bottom - bmp.Height - 14);
+                    windows.Add(w);
+                }
+            }
+        }
+
+        static Bitmap Draw(Color color, string text)
+        {
+            float scale;
+            using (Graphics g0 = Graphics.FromHwnd(IntPtr.Zero)) scale = g0.DpiX / 96f;
+            int icon = (int)(30 * scale), pad = (int)(6 * scale), h = icon + pad * 2;
+            using (Font font = new Font("Malgun Gothic", 9f, FontStyle.Bold))
+            {
+                int tw;
+                using (Bitmap t = new Bitmap(1, 1))
+                using (Graphics g = Graphics.FromImage(t))
+                    tw = (int)Math.Ceiling(g.MeasureString(text, font).Width);
+                int w = pad + icon + pad + tw + pad * 2;
+                Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    g.Clear(Color.Transparent);
+                    using (GraphicsPath p = new GraphicsPath())
+                    {
+                        p.AddArc(0, 0, h, h, 90, 180);
+                        p.AddArc(w - h - 1, 0, h, h, 270, 180);
+                        p.CloseFigure();
+                        using (SolidBrush b = new SolidBrush(Color.FromArgb(205, 24, 24, 28))) g.FillPath(b, p);
+                    }
+                    using (Bitmap ic = Logo.Render(icon, color)) g.DrawImage(ic, pad, pad, icon, icon);
+                    SizeF ts = g.MeasureString(text, font);
+                    using (SolidBrush wb = new SolidBrush(Color.White))
+                        g.DrawString(text, font, wb, pad + icon + pad, (h - ts.Height) / 2f);
+                }
+                return bmp;
+            }
+        }
+    }
+
     // 단축키(WM_HOTKEY)를 받는 보이지 않는 창
     sealed class MessageWindow : Control
     {
@@ -1770,6 +1901,16 @@ namespace KeyHop
                 items.Add(toggleItems[0]);
             }
             items.Add(new MenuItem("-"));
+            MenuItem badgeItem = new MenuItem("전환 중일 때 화면 구석에 표시");
+            badgeItem.Checked = cfg.ShowBadge;
+            badgeItem.Click += delegate
+            {
+                cfg.ShowBadge = !cfg.ShowBadge;
+                badgeItem.Checked = cfg.ShowBadge;
+                cfg.Save();
+                Refresh();
+            };
+            items.Add(badgeItem);
             MenuItem open = new MenuItem("설정...");
             open.Click += delegate { ShowSettings(); };
             MenuItem folder = new MenuItem("설정 폴더 열기");
@@ -2008,6 +2149,9 @@ namespace KeyHop
                 if (iconHandle != IntPtr.Zero) Native.DestroyIcon(iconHandle);
                 iconHandle = h;
             }
+
+            bool switched = color.ToArgb() == green.ToArgb() || color.ToArgb() == orange.ToArgb();
+            if (Config.ShowBadge && switched) Badge.Show(color, text); else Badge.Hide();
         }
 
         public static bool AutoStartEnabled()
