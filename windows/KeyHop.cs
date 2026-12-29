@@ -989,12 +989,12 @@ namespace KeyHop
         }
     }
 
-    // 트레이 아이콘: 상태 색 바탕 위에 캐릭터 머리 (head.png 는 실행 파일에 포함된다)
+    // 트레이 아이콘: 캐릭터 머리 + 상태 색 점 (head.png 는 실행 파일에 포함된다)
     static class Logo
     {
         static Image head;
 
-        static Image Head()
+        public static Image Head()
         {
             if (head == null)
             {
@@ -1017,29 +1017,24 @@ namespace KeyHop
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
-                float d = size * 0.45f;
-                using (GraphicsPath p = new GraphicsPath())
-                {
-                    p.AddArc(0, 0, d, d, 180, 90);
-                    p.AddArc(size - d, 0, d, d, 270, 90);
-                    p.AddArc(size - d, size - d, d, d, 0, 90);
-                    p.AddArc(0, size - d, d, d, 90, 90);
-                    p.CloseFigure();
-                    using (SolidBrush b = new SolidBrush(color)) g.FillPath(b, p);
-                }
+                // 캐릭터를 바탕 없이 크게 그리고, 상태는 오른쪽 아래의 색 점으로 알린다
                 Image h = Head();
                 if (h != null)
                 {
-                    float w = size * 0.90f, hh = w * h.Height / h.Width;
-                    g.DrawImage(h, (size - w) / 2, (size - hh) / 2, w, hh);
+                    float w = size, hh = w * h.Height / h.Width;
+                    g.DrawImage(h, 0, (size - hh) / 2, w, hh);
                 }
+                float dot = size * 0.40f, ring = Math.Max(1f, size * 0.05f);
+                using (SolidBrush wb = new SolidBrush(Color.White))
+                    g.FillEllipse(wb, size - dot - ring, size - dot - ring, dot + ring, dot + ring);
+                using (SolidBrush cb = new SolidBrush(color))
+                    g.FillEllipse(cb, size - dot - ring / 2, size - dot - ring / 2, dot, dot);
             }
             return bmp;
         }
     }
 
-    // 화면 오른쪽 아래에 떠 있는 작은 상태 표시 (전환되어 있는 동안만 보인다).
-    // 클릭이 통과하고 포커스를 가져가지 않으며, 모니터마다 하나씩 띄운다.
+    // 화면 구석 캐릭터를 그리는 창. 클릭이 통과하고 포커스를 가져가지 않는다.
     sealed class BadgeWindow : Form
     {
         [StructLayout(LayoutKind.Sequential)] struct PT { public int x, y; }
@@ -1085,7 +1080,7 @@ namespace KeyHop
                 SZ size = new SZ();
                 size.cx = bmp.Width; size.cy = bmp.Height;
                 BLEND blend = new BLEND();
-                blend.Alpha = 215; blend.Format = 1; // AC_SRC_ALPHA
+                blend.Alpha = 240; blend.Format = 1; // AC_SRC_ALPHA
                 UpdateLayeredWindow(Handle, screen, ref pos, ref size, mem, ref src, 0, ref blend, 2);
             }
             finally
@@ -1097,72 +1092,101 @@ namespace KeyHop
         }
     }
 
+    // 이 기기가 원격으로 조작되고 있는 동안, 모니터마다 오른쪽 아래에서 캐릭터가 둥실거린다
     static class Badge
     {
         static readonly List<BadgeWindow> windows = new List<BadgeWindow>();
+        static readonly List<Point> positions = new List<Point>();
+        static System.Windows.Forms.Timer timer;
         static string shown;
+        static float scale = 1f;
+        static readonly Stopwatch clock = Stopwatch.StartNew();
 
         public static void Hide()
         {
             if (shown == null) return;
             shown = null;
+            if (timer != null) timer.Stop();
             foreach (BadgeWindow w in windows) w.Close();
             windows.Clear();
+            positions.Clear();
         }
 
-        public static void Show(Color color, string text)
+        public static void Show()
         {
             Screen[] screens = Screen.AllScreens;
-            string key = color.ToArgb() + "|" + text + "|" + screens.Length;
+            string key = "";
             foreach (Screen s in screens) key += "|" + s.WorkingArea;
             if (key == shown) return;
             Hide();
             shown = key;
 
-            using (Bitmap bmp = Draw(color, text))
+            using (Graphics g0 = Graphics.FromHwnd(IntPtr.Zero)) scale = g0.DpiX / 96f;
+            int size = (int)(84 * scale), margin = (int)(8 * scale);
+            foreach (Screen s in screens)
             {
-                foreach (Screen s in screens)
-                {
-                    BadgeWindow w = new BadgeWindow();
-                    w.Show();
-                    w.SetImage(bmp, s.WorkingArea.Right - bmp.Width - 10, s.WorkingArea.Bottom - bmp.Height - 10);
-                    windows.Add(w);
-                }
+                BadgeWindow w = new BadgeWindow();
+                w.Show();
+                windows.Add(w);
+                positions.Add(new Point(s.WorkingArea.Right - size - margin, s.WorkingArea.Bottom - size - margin));
             }
+            if (timer == null)
+            {
+                timer = new System.Windows.Forms.Timer();
+                timer.Interval = 40;
+                timer.Tick += delegate { Paint(); };
+            }
+            Paint();
+            timer.Start();
         }
 
-        static Bitmap Draw(Color color, string text)
+        static void Paint()
         {
-            float scale;
-            using (Graphics g0 = Graphics.FromHwnd(IntPtr.Zero)) scale = g0.DpiX / 96f;
-            int icon = (int)(22 * scale), pad = (int)(4 * scale), h = icon + pad * 2;
-            using (Font font = new Font("Malgun Gothic", 8f, FontStyle.Bold))
+            using (Bitmap bmp = Frame(clock.Elapsed.TotalSeconds))
+                for (int i = 0; i < windows.Count; i++)
+                    windows[i].SetImage(bmp, positions[i].X, positions[i].Y);
+        }
+
+        // 한 장면: 머리가 위아래로 둥실거리며 살짝 갸웃하고, 머리 위 무선 표시가 차례로 켜진다
+        static Bitmap Frame(double t)
+        {
+            int size = (int)(84 * scale);
+            Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            Image head = Logo.Head();
+            if (head == null) return bmp;
+            using (Graphics g = Graphics.FromImage(bmp))
             {
-                int tw;
-                using (Bitmap t = new Bitmap(1, 1))
-                using (Graphics g = Graphics.FromImage(t))
-                    tw = (int)Math.Ceiling(g.MeasureString(text, font).Width);
-                int w = pad + icon + pad / 2 + tw + pad;
-                Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-                using (Graphics g = Graphics.FromImage(bmp))
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+                float hw = 56 * scale, hh = hw * head.Height / head.Width;
+                float bob = (float)Math.Sin(t * 2 * Math.PI / 2.4) * 3f * scale;
+                float tilt = (float)Math.Sin(t * 2 * Math.PI / 3.6) * 4f;
+                g.TranslateTransform(size / 2f, size * 0.62f + bob);
+                g.RotateTransform(tilt);
+                g.DrawImage(head, -hw / 2 - 5 * scale, -hh / 2, hw, hh);
+
+                Color orange = Color.FromArgb(247, 140, 30);
+                float cx = hw * 0.26f, cy = -hh / 2 - 6 * scale;
+                using (SolidBrush ob = new SolidBrush(orange))
+                    g.FillEllipse(ob, cx - 2.3f * scale, cy - 2.3f * scale, 4.6f * scale, 4.6f * scale);
+                double phase = (t % 1.8) / 1.8;
+                float[] radii = { 6f, 11f, 16f };
+                for (int i = 0; i < radii.Length; i++)
                 {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                    g.Clear(Color.Transparent);
-                    using (GraphicsPath p = new GraphicsPath())
+                    double start = 0.15 + 0.2 * i;
+                    double alpha = phase < start ? 0 : phase < start + 0.08 ? (phase - start) / 0.08 : phase < 0.85 ? 1 : (1 - phase) / 0.15;
+                    if (alpha <= 0) continue;
+                    float r = radii[i] * scale;
+                    using (Pen pen = new Pen(Color.FromArgb((int)(255 * alpha), orange), 2.6f * scale))
                     {
-                        p.AddArc(0, 0, h, h, 90, 180);
-                        p.AddArc(w - h - 1, 0, h, h, 270, 180);
-                        p.CloseFigure();
-                        using (SolidBrush b = new SolidBrush(Color.FromArgb(205, 24, 24, 28))) g.FillPath(b, p);
+                        pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                        g.DrawArc(pen, cx - r, cy - r, r * 2, r * 2, 228f, 84f);
                     }
-                    using (Bitmap ic = Logo.Render(icon, color)) g.DrawImage(ic, pad, pad, icon, icon);
-                    SizeF ts = g.MeasureString(text, font);
-                    using (SolidBrush wb = new SolidBrush(Color.White))
-                        g.DrawString(text, font, wb, pad + icon + pad / 2, (h - ts.Height) / 2f);
                 }
-                return bmp;
             }
+            return bmp;
         }
     }
 
@@ -1901,7 +1925,7 @@ namespace KeyHop
                 items.Add(toggleItems[0]);
             }
             items.Add(new MenuItem("-"));
-            MenuItem badgeItem = new MenuItem("전환 중일 때 화면 구석에 표시");
+            MenuItem badgeItem = new MenuItem("원격 조작 중일 때 화면 구석에 캐릭터 표시");
             badgeItem.Checked = cfg.ShowBadge;
             badgeItem.Click += delegate
             {
@@ -2150,14 +2174,9 @@ namespace KeyHop
                 iconHandle = h;
             }
 
-            bool switched = color.ToArgb() == green.ToArgb() || color.ToArgb() == orange.ToArgb();
-            // 화면 구석 표시는 짧게: 무엇이 넘어가 있는지만
-            string shortText;
-            if (Config.IsLaptop)
-                shortText = laptop.PcMouse ? "PC 마우스" : laptop.KbRemote && laptop.PtrRemote ? "키보드·트랙패드" : laptop.KbRemote ? "키보드" : "트랙패드";
-            else
-                shortText = pcMouse.Active ? "마우스→노트북" : server.MacState == 3 ? "키보드·트랙패드" : server.MacState == 1 ? "키보드" : "트랙패드";
-            if (Config.ShowBadge && switched) Badge.Show(color, shortText); else Badge.Hide();
+// 이 기기가 원격으로 조작되고 있을 때만 화면 구석에 캐릭터를 띄운다
+            bool controlled = Config.IsLaptop ? laptop.PcMouse : server.MacState != 0;
+            if (Config.ShowBadge && controlled) Badge.Show(); else Badge.Hide();
         }
 
         public static bool AutoStartEnabled()

@@ -2,6 +2,7 @@
 //  - 맥북 키보드 / 트랙패드 입력을 PC 로 보낸다.
 //  - PC 마우스 입력을 받아 맥북 포인터를 움직인다.
 // 빌드: sh build.sh   (Xcode Command Line Tools 필요: xcode-select --install)
+import QuartzCore
 import Cocoa
 import Network
 import CryptoKit
@@ -560,29 +561,30 @@ final class PointerInjector {
 
 // MARK: - 설정 창
 
-// 화면 오른쪽 아래에 떠 있는 작은 상태 표시 (전환되어 있는 동안만 보인다).
-// 클릭이 통과하고, 전체 화면 앱 위에도 보이며, 모니터마다 하나씩 띄운다.
+// 이 맥이 원격으로 조작되고 있는 동안(PC 마우스 → 맥북), 모니터마다 오른쪽 아래에서 캐릭터가 둥실거린다.
+// 클릭이 통과하고, 전체 화면 앱 위에도 보인다.
 final class Badge {
     private var panels: [NSPanel] = []
     private var shown: String? = nil
+    private lazy var headImage: NSImage = {
+        if let url = Bundle.main.url(forResource: "head", withExtension: "png"),
+           let img = NSImage(contentsOf: url) { return img }
+        return NSApp.applicationIconImage
+    }()
 
-    func update(_ text: String?) {
-        let key = text.map { $0 + "|" + NSScreen.screens.map { NSStringFromRect($0.visibleFrame) }.joined() }
+    func update(_ on: Bool) {
+        let key: String? = on ? NSScreen.screens.map { NSStringFromRect($0.visibleFrame) }.joined() : nil
         if key == shown { return }
         shown = key
         for p in panels { p.orderOut(nil) }
         panels.removeAll()
-        guard let text = text else { return }
+        guard on else { return }
 
+        let size: CGFloat = 84
+        let orange = NSColor(calibratedRed: 0.97, green: 0.55, blue: 0.12, alpha: 1).cgColor
         for screen in NSScreen.screens {
-            let label = NSTextField(labelWithString: text)
-            label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-            label.textColor = .white
-            label.sizeToFit()
-            let h: CGFloat = 28, pad: CGFloat = 4, iconSize: CGFloat = 20
-            let w = pad + iconSize + 5 + label.frame.width + 10
             let vf = screen.visibleFrame
-            let frame = NSRect(x: vf.maxX - w - 10, y: vf.minY + 10, width: w, height: h)
+            let frame = NSRect(x: vf.maxX - size - 8, y: vf.minY + 8, width: size, height: size)
             let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
             panel.isOpaque = false
@@ -592,19 +594,67 @@ final class Badge {
             panel.ignoresMouseEvents = true
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            panel.alphaValue = 0.85
+            panel.alphaValue = 0.94
 
-            let bg = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-            bg.wantsLayer = true
-            bg.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.85).cgColor
-            bg.layer?.cornerRadius = h / 2
-            let icon = NSImageView(frame: NSRect(x: pad, y: (h - iconSize) / 2, width: iconSize, height: iconSize))
-            icon.image = NSApp.applicationIconImage
-            icon.imageScaling = .scaleProportionallyUpOrDown
-            label.setFrameOrigin(NSPoint(x: pad + iconSize + 5, y: (h - label.frame.height) / 2))
-            bg.addSubview(icon)
-            bg.addSubview(label)
-            panel.contentView = bg
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+            host.wantsLayer = true
+            let body = CALayer()
+            body.frame = host.bounds
+
+            let hw: CGFloat = 56
+            let hh = hw * headImage.size.height / max(headImage.size.width, 1)
+            let head = CALayer()
+            head.frame = CGRect(x: (size - hw) / 2 - 5, y: 10, width: hw, height: hh)
+            head.contents = headImage
+            head.contentsGravity = .resizeAspect
+            body.addSublayer(head)
+
+            // 머리 위 무선 표시: 점은 항상, 호는 차례로 켜졌다 꺼진다
+            let c = CGPoint(x: size / 2 + hw * 0.26, y: 10 + hh + 6)
+            let dot = CAShapeLayer()
+            dot.path = CGPath(ellipseIn: CGRect(x: c.x - 2.3, y: c.y - 2.3, width: 4.6, height: 4.6), transform: nil)
+            dot.fillColor = orange
+            body.addSublayer(dot)
+            let radii: [CGFloat] = [6, 11, 16]
+            for (i, r) in radii.enumerated() {
+                let arc = CAShapeLayer()
+                let path = CGMutablePath()
+                path.addArc(center: c, radius: r, startAngle: CGFloat.pi * 0.27, endAngle: CGFloat.pi * 0.73, clockwise: false)
+                arc.path = path
+                arc.strokeColor = orange
+                arc.fillColor = nil
+                arc.lineWidth = 2.6
+                arc.lineCap = .round
+                arc.opacity = 0
+                let start = 0.15 + 0.2 * Double(i)
+                let pulse = CAKeyframeAnimation(keyPath: "opacity")
+                pulse.values = [0, 0, 1, 1, 0]
+                pulse.keyTimes = [0, NSNumber(value: start), NSNumber(value: start + 0.08), 0.85, 1]
+                pulse.duration = 1.8
+                pulse.repeatCount = .infinity
+                arc.add(pulse, forKey: "pulse")
+                body.addSublayer(arc)
+            }
+
+            let bob = CABasicAnimation(keyPath: "transform.translation.y")
+            bob.fromValue = -3
+            bob.toValue = 3
+            bob.duration = 1.2
+            bob.autoreverses = true
+            bob.repeatCount = .infinity
+            bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            body.add(bob, forKey: "bob")
+            let tilt = CABasicAnimation(keyPath: "transform.rotation.z")
+            tilt.fromValue = -0.07
+            tilt.toValue = 0.07
+            tilt.duration = 1.8
+            tilt.autoreverses = true
+            tilt.repeatCount = .infinity
+            tilt.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            body.add(tilt, forKey: "tilt")
+
+            host.layer?.addSublayer(body)
+            panel.contentView = host
             panel.setFrame(frame, display: true)
             panel.orderFrontRegardless()
             panels.append(panel)
@@ -844,7 +894,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             actionItems.append(item)
         }
         menu.addItem(NSMenuItem.separator())
-        badgeItem = NSMenuItem(title: "전환 중일 때 화면 구석에 표시", action: #selector(toggleBadge), keyEquivalent: "")
+        badgeItem = NSMenuItem(title: "원격 조작 중일 때 화면 구석에 캐릭터 표시", action: #selector(toggleBadge), keyEquivalent: "")
         badgeItem.target = self
         menu.addItem(badgeItem)
         let open = NSMenuItem(title: "설정…", action: #selector(openSettings), keyEquivalent: "")
@@ -1270,12 +1320,8 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     func updateUI() {
-        var switchedParts: [String] = []
-        if kbRemote { switchedParts.append("키보드") }
-        if ptrRemote { switchedParts.append("트랙패드") }
-        if pcMouse { switchedParts.append("PC 마우스") }
         badgeItem.state = settings.showBadge ? .on : .off
-        badge.update(settings.showBadge && !switchedParts.isEmpty ? switchedParts.joined(separator: "·") + (kbRemote || ptrRemote ? " → PC" : "") : nil)
+        badge.update(settings.showBadge && pcMouse)
 
         var title = kbRemote ? "⌨ PC" : "⌨ Mac"
         if ptrRemote { title += " 🖱→PC" }

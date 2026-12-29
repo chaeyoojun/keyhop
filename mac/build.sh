@@ -24,6 +24,7 @@ for s in 16 32 128 256 512; do
   sips -z $d $d AppIcon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+cp head.png "$APP/Contents/Resources/head.png"
 
 sed "s/__VERSION__/$VERSION/g" Info.plist > "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
