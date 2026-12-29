@@ -44,6 +44,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""KeyHop"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""KeyHop"" dir=in action=allow program=""{app}\KeyHop.exe"" enable=yes profile=any"; Flags: runhidden
 Filename: "{app}\KeyHop.exe"; Description: "Launch KeyHop"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; After an in-app update (silent install) start the new version again
+Filename: "{app}\KeyHop.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/im KeyHop.exe /f"; Flags: runhidden; RunOnceId: "KillApp"

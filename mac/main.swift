@@ -719,6 +719,115 @@ final class Badge {
     }
 }
 
+// GitHub 릴리스에서 새 버전을 확인하고, 사용자가 누르면 dmg 를 받아 앱을 교체한다.
+final class Updater {
+    static let current = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
+    static let releasePage = URL(string: "https://github.com/chaeyoojun/keyhop/releases/latest")!
+    private let api = URL(string: "https://api.github.com/repos/chaeyoojun/keyhop/releases/latest")!
+    private let downloadPrefix = "https://github.com/chaeyoojun/keyhop/releases/download/"
+
+    private(set) var latest: String? = nil     // 새 버전이 있으면 그 버전
+    private var dmgURL: URL? = nil
+    private var digest: String? = nil
+    private var timer: Timer?
+
+    // 개발용 빌드(0.0.0)는 업데이트를 확인하지 않는다
+    var enabled: Bool { return Updater.current != "0.0.0" }
+
+    func startChecking(_ onDone: @escaping () -> Void) {
+        guard enabled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { self.check { _ in onDone() } }
+        timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in self.check { _ in onDone() } }
+    }
+
+    // 완료되면 메인 스레드에서 호출한다. 실패하면 오류 문구를 넘긴다.
+    func check(_ done: @escaping (String?) -> Void) {
+        var req = URLRequest(url: api, timeoutInterval: 15)
+        req.setValue("KeyHop-Updater", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { data, _, error in
+            var failure: String? = error?.localizedDescription
+            var found: (String, URL, String?)? = nil
+            if let data = data, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let tagName = o["tag_name"] as? String {
+                let tag = tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName
+                if tag.compare(Updater.current, options: .numeric) == .orderedDescending,
+                   let assets = o["assets"] as? [[String: Any]] {
+                    for a in assets where (a["name"] as? String) == "KeyHop.dmg" {
+                        // 이 저장소의 릴리스 파일이 아니면 받지 않는다
+                        if let s = a["browser_download_url"] as? String, s.hasPrefix(self.downloadPrefix), let u = URL(string: s) {
+                            found = (tag, u, a["digest"] as? String)
+                        }
+                    }
+                }
+            } else if failure == nil {
+                failure = "응답을 읽지 못했습니다"
+            }
+            DispatchQueue.main.async {
+                if failure == nil {
+                    self.latest = found?.0
+                    self.dmgURL = found?.1
+                    self.digest = found?.2
+                }
+                done(failure)
+            }
+        }.resume()
+    }
+
+    // 앱을 바꿔 넣을 수 있는 위치에서 실행 중인지 (dmg 안이나 격리 위치에서 실행 중이면 불가)
+    var canReplaceApp: Bool {
+        let path = Bundle.main.bundlePath
+        if path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") { return false }
+        return FileManager.default.isWritableFile(atPath: (path as NSString).deletingLastPathComponent)
+    }
+
+    // dmg 를 받아(가능하면 SHA-256 확인) 교체 스크립트를 띄운다. 성공하면 호출한 쪽이 앱을 종료해야 한다.
+    func downloadAndInstall(_ done: @escaping (String?) -> Void) {
+        guard let url = dmgURL else { done("받을 파일이 없습니다"); return }
+        URLSession.shared.downloadTask(with: url) { tmp, _, error in
+            var failure: String? = error?.localizedDescription
+            let dmg = FileManager.default.temporaryDirectory.appendingPathComponent("KeyHop-update.dmg")
+            if failure == nil, let tmp = tmp {
+                try? FileManager.default.removeItem(at: dmg)
+                do { try FileManager.default.moveItem(at: tmp, to: dmg) } catch { failure = error.localizedDescription }
+            } else if failure == nil {
+                failure = "내려받지 못했습니다"
+            }
+            if failure == nil, let expected = self.digest, expected.hasPrefix("sha256:"),
+               let data = try? Data(contentsOf: dmg) {
+                let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                if actual != expected.dropFirst(7).lowercased() {
+                    try? FileManager.default.removeItem(at: dmg)
+                    failure = "내려받은 파일이 릴리스의 파일과 다릅니다"
+                }
+            }
+            if failure == nil {
+                // 이 앱이 종료되기를 기다렸다가 새 앱으로 바꾸고 다시 실행한다. 실패하면 원래 앱을 되살린다.
+                let script = """
+                DMG="$1"; APP="$2"; PID="$3"
+                MNT=$(mktemp -d /tmp/keyhop-update.XXXXXX)
+                while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
+                if hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" >/dev/null 2>&1 && [ -d "$MNT/KeyHop.app" ]; then
+                  rm -rf "$APP.old"
+                  mv "$APP" "$APP.old"
+                  if ditto "$MNT/KeyHop.app" "$APP"; then rm -rf "$APP.old"; else rm -rf "$APP"; mv "$APP.old" "$APP"; fi
+                fi
+                hdiutil detach "$MNT" >/dev/null 2>&1
+                rmdir "$MNT" 2>/dev/null
+                rm -f "$DMG"
+                open "$APP"
+                """
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                p.arguments = ["-c", script, "keyhop-update", dmg.path, Bundle.main.bundlePath,
+                               String(ProcessInfo.processInfo.processIdentifier)]
+                do { try p.run() } catch { failure = error.localizedDescription }
+            }
+            DispatchQueue.main.async { done(failure) }
+        }.resume()
+    }
+}
+
 final class SettingsWindow: NSObject {
     private let window: NSWindow
     private let statusLabel = NSTextField(labelWithString: "")
@@ -900,6 +1009,10 @@ final class Controller: NSObject, NSApplicationDelegate {
     let injector = PointerInjector()
     var statusItem: NSStatusItem!
     var badgeItem: NSMenuItem!
+    var updateItem: NSMenuItem!
+    let updater = Updater()
+    var updateBusy = false
+    var updateNotified = false
     let badge = Badge()
     var stateItem: NSMenuItem!
     var actionItems: [NSMenuItem] = []
@@ -954,6 +1067,11 @@ final class Controller: NSObject, NSApplicationDelegate {
         badgeItem = NSMenuItem(title: "원격 조작 중일 때 화면 구석에 캐릭터 표시", action: #selector(toggleBadge), keyEquivalent: "")
         badgeItem.target = self
         menu.addItem(badgeItem)
+        updateItem = NSMenuItem(title: "", action: #selector(updateClicked), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+        showUpdateState()
+        updater.startChecking { [weak self] in self?.updateChecked(manual: false) }
         let open = NSMenuItem(title: "설정…", action: #selector(openSettings), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
@@ -1361,6 +1479,78 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     @objc func openSettings() {
         settingsWindow.show()
+    }
+
+    // ---- 업데이트
+    func showUpdateState() {
+        if updateBusy { return }
+        if let v = updater.latest {
+            updateItem.title = "새 버전 \(v) 으로 업데이트"
+        } else {
+            updateItem.title = "업데이트 확인 (현재 \(Updater.current))"
+        }
+    }
+
+    func updateChecked(manual: Bool) {
+        showUpdateState()
+        guard let v = updater.latest else {
+            if manual { infoAlert("최신 버전입니다 (\(Updater.current)).") }
+            return
+        }
+        if !manual && !updateNotified {
+            updateNotified = true
+            statusItem.button?.title = (statusItem.button?.title ?? "") + " ⬆"
+            logLine("새 버전 \(v) 있음")
+        }
+    }
+
+    func infoAlert(_ text: String) {
+        let a = NSAlert()
+        a.messageText = "KeyHop"
+        a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+
+    @objc func updateClicked() {
+        if updateBusy { return }
+        guard let v = updater.latest else {
+            guard updater.enabled else { infoAlert("개발용 빌드라 업데이트를 확인하지 않습니다."); return }
+            updateBusy = true
+            updateItem.title = "업데이트 확인 중…"
+            updater.check { [weak self] failure in
+                guard let self = self else { return }
+                self.updateBusy = false
+                self.showUpdateState()
+                if let failure = failure { self.infoAlert("업데이트를 확인하지 못했습니다: \(failure)") }
+                else { self.updateChecked(manual: true) }
+            }
+            return
+        }
+        if !updater.canReplaceApp {
+            NSWorkspace.shared.open(Updater.releasePage)   // 앱을 바꿔 넣을 수 없는 위치면 내려받기 페이지만 연다
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "KeyHop \(v) 으로 업데이트할까요?"
+        a.informativeText = "새 버전을 내려받아 앱을 교체하고 다시 실행합니다. 업데이트 후 손쉬운 사용 권한을 다시 허용해야 할 수 있습니다."
+        a.addButton(withTitle: "업데이트")
+        a.addButton(withTitle: "취소")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() != .alertFirstButtonReturn { return }
+        updateBusy = true
+        updateItem.title = "새 버전을 내려받는 중…"
+        updater.downloadAndInstall { [weak self] failure in
+            guard let self = self else { return }
+            if let failure = failure {
+                self.updateBusy = false
+                self.showUpdateState()
+                logLine("업데이트 실패: \(failure)")
+                self.infoAlert("업데이트하지 못했습니다: \(failure)")
+            } else {
+                self.quitApp()   // 교체 스크립트가 종료를 기다리고 있다
+            }
+        }
     }
 
     @objc func quitApp() {

@@ -7,3 +7,4 @@ KeyHop.app/
 .DS_Store
 dist/
 build/
+windows/Version.cs

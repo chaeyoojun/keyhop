@@ -1241,6 +1241,82 @@ namespace KeyHop
         }
     }
 
+    // GitHub 릴리스에서 새 버전을 확인하고, 사용자가 누르면 설치 파일을 받아 실행한다.
+    static class Updater
+    {
+        const string Api = "https://api.github.com/repos/chaeyoojun/keyhop/releases/latest";
+        const string DownloadPrefix = "https://github.com/chaeyoojun/keyhop/releases/download/";
+        public const string ReleasePage = "https://github.com/chaeyoojun/keyhop/releases/latest";
+
+        public static string Latest;     // 새 버전이 있으면 그 버전, 없으면 null
+        static string url, digest;
+
+        // 개발용 빌드(0.0.0)는 업데이트를 확인하지 않는다
+        public static bool Enabled { get { return BuildInfo.Version != "0.0.0"; } }
+
+        static bool Newer(string candidate)
+        {
+            Version a, b;
+            return Version.TryParse(candidate, out a) && Version.TryParse(BuildInfo.Version, out b) && a > b;
+        }
+
+        // 새 버전이 있으면 true. 실패하면 예외.
+        public static bool Check()
+        {
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(Api);
+            req.UserAgent = "KeyHop-Updater";
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = 15000;
+            string json;
+            using (WebResponse resp = req.GetResponse())
+            using (StreamReader r = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                json = r.ReadToEnd();
+            Dictionary<string, object> o = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            string tag = Convert.ToString(o["tag_name"]).TrimStart('v');
+            if (!Newer(tag)) { Latest = null; return false; }
+            string foundUrl = null, foundDigest = null;
+            IList assets = o.ContainsKey("assets") ? o["assets"] as IList : null;
+            if (assets != null)
+                foreach (object item in assets)
+                {
+                    Dictionary<string, object> a = item as Dictionary<string, object>;
+                    if (a == null || Convert.ToString(a["name"]) != "KeyHop-Setup.exe") continue;
+                    foundUrl = Convert.ToString(a["browser_download_url"]);
+                    if (a.ContainsKey("digest") && a["digest"] != null) foundDigest = Convert.ToString(a["digest"]);
+                }
+            // 이 저장소의 릴리스 파일이 아니면 받지 않는다
+            if (foundUrl == null || !foundUrl.StartsWith(DownloadPrefix, StringComparison.Ordinal)) { Latest = null; return false; }
+            url = foundUrl; digest = foundDigest; Latest = tag;
+            return true;
+        }
+
+        // 설치 파일을 받아(가능하면 SHA-256 확인) 실행한다. 설치 파일이 이 프로그램을 종료시키고 새 버전을 다시 띄운다.
+        public static void DownloadAndRun()
+        {
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            string file = Path.Combine(Path.GetTempPath(), "KeyHop-Setup-" + Latest + ".exe");
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers[HttpRequestHeader.UserAgent] = "KeyHop-Updater";
+                wc.DownloadFile(url, file);
+            }
+            if (digest != null && digest.StartsWith("sha256:"))
+            {
+                string actual;
+                using (SHA256 sha = SHA256.Create())
+                using (FileStream fs = File.OpenRead(file))
+                    actual = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                if (actual != digest.Substring(7).ToLowerInvariant())
+                {
+                    File.Delete(file);
+                    throw new Exception("내려받은 파일이 릴리스의 파일과 다릅니다.");
+                }
+            }
+            Process.Start(file, "/SILENT /NORESTART");
+        }
+    }
+
     // 단축키(WM_HOTKEY)를 받는 보이지 않는 창
     sealed class MessageWindow : Control
     {
@@ -1946,6 +2022,8 @@ namespace KeyHop
         object pmTarget;       // 마우스를 보내고 있는 상대 연결
         System.Windows.Forms.Timer hotkeyRetry;
         int hotkeyRetries;
+        readonly MenuItem updateItem = new MenuItem("");
+        bool updateBusy, updateNotified;
 
         public TrayApp(Config cfg, string dir)
         {
@@ -1986,6 +2064,9 @@ namespace KeyHop
                 Refresh();
             };
             items.Add(badgeItem);
+            updateItem.Click += delegate { UpdateClicked(); };
+            items.Add(updateItem);
+            ShowUpdateState();
             MenuItem open = new MenuItem("설정...");
             open.Click += delegate { ShowSettings(); };
             MenuItem folder = new MenuItem("설정 폴더 열기");
@@ -1999,6 +2080,7 @@ namespace KeyHop
             tray.ContextMenu = new ContextMenu(items.ToArray());
             tray.DoubleClick += delegate { ShowSettings(); };
             tray.Visible = true;
+            StartUpdateChecks();
 
             if (cfg.IsLaptop)
             {
@@ -2055,6 +2137,89 @@ namespace KeyHop
         {
             Cleanup();
             Application.Exit();
+        }
+
+        // ---- 업데이트
+        void ShowUpdateState()
+        {
+            if (updateBusy) return;
+            updateItem.Enabled = true;
+            updateItem.Text = Updater.Latest != null
+                ? "새 버전 " + Updater.Latest + " 으로 업데이트"
+                : "업데이트 확인 (현재 " + BuildInfo.Version + ")";
+        }
+
+        // 시작할 때와 6시간마다 조용히 확인한다
+        void StartUpdateChecks()
+        {
+            if (!Updater.Enabled) return;
+            Thread t = new Thread(delegate ()
+            {
+                Thread.Sleep(20000);
+                while (true)
+                {
+                    try { Updater.Check(); } catch { }
+                    try { ui.BeginInvoke((MethodInvoker)delegate { UpdateChecked(false); }); } catch { }
+                    Thread.Sleep(6 * 3600 * 1000);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void UpdateChecked(bool manual)
+        {
+            ShowUpdateState();
+            if (Updater.Latest != null && (manual || !updateNotified))
+            {
+                updateNotified = true;
+                tray.ShowBalloonTip(8000, "KeyHop", "새 버전 " + Updater.Latest + " 이 있습니다. 트레이 메뉴에서 업데이트할 수 있습니다.", ToolTipIcon.Info);
+            }
+            else if (manual)
+                tray.ShowBalloonTip(4000, "KeyHop", "최신 버전입니다 (" + BuildInfo.Version + ").", ToolTipIcon.Info);
+        }
+
+        void UpdateClicked()
+        {
+            if (updateBusy) return;
+            bool install = Updater.Latest != null;
+            if (install && File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "config.json")))
+            {
+                // 설치하지 않고 폴더에서 바로 쓰는 경우에는 내려받기 페이지만 연다
+                Process.Start(Updater.ReleasePage);
+                return;
+            }
+            updateBusy = true;
+            updateItem.Enabled = false;
+            updateItem.Text = install ? "새 버전을 내려받는 중..." : "업데이트 확인 중...";
+            Thread t = new Thread(delegate ()
+            {
+                string error = null;
+                try
+                {
+                    if (install) Updater.DownloadAndRun();
+                    else Updater.Check();
+                }
+                catch (Exception ex) { error = ex.Message; }
+                try
+                {
+                    ui.BeginInvoke((MethodInvoker)delegate
+                    {
+                        updateBusy = false;
+                        if (error != null)
+                        {
+                            Log.Write("업데이트 실패: " + error);
+                            ShowUpdateState();
+                            tray.ShowBalloonTip(6000, "KeyHop", (install ? "업데이트하지 못했습니다: " : "업데이트를 확인하지 못했습니다: ") + error, ToolTipIcon.Warning);
+                        }
+                        else if (install) updateItem.Text = "설치 중...";   // 설치 파일이 곧 이 프로그램을 종료시킨다
+                        else UpdateChecked(true);
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         void Cleanup()
