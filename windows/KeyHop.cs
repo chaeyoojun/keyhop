@@ -1125,7 +1125,7 @@ namespace KeyHop
                 {
                     BadgeWindow w = new BadgeWindow();
                     w.Show();
-                    w.SetImage(bmp, s.WorkingArea.Right - bmp.Width - 14, s.WorkingArea.Bottom - bmp.Height - 14);
+                    w.SetImage(bmp, s.WorkingArea.Right - bmp.Width - 10, s.WorkingArea.Bottom - bmp.Height - 10);
                     windows.Add(w);
                 }
             }
@@ -1135,14 +1135,14 @@ namespace KeyHop
         {
             float scale;
             using (Graphics g0 = Graphics.FromHwnd(IntPtr.Zero)) scale = g0.DpiX / 96f;
-            int icon = (int)(30 * scale), pad = (int)(6 * scale), h = icon + pad * 2;
-            using (Font font = new Font("Malgun Gothic", 9f, FontStyle.Bold))
+            int icon = (int)(22 * scale), pad = (int)(4 * scale), h = icon + pad * 2;
+            using (Font font = new Font("Malgun Gothic", 8f, FontStyle.Bold))
             {
                 int tw;
                 using (Bitmap t = new Bitmap(1, 1))
                 using (Graphics g = Graphics.FromImage(t))
                     tw = (int)Math.Ceiling(g.MeasureString(text, font).Width);
-                int w = pad + icon + pad + tw + pad * 2;
+                int w = pad + icon + pad / 2 + tw + pad;
                 Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
@@ -1159,7 +1159,7 @@ namespace KeyHop
                     using (Bitmap ic = Logo.Render(icon, color)) g.DrawImage(ic, pad, pad, icon, icon);
                     SizeF ts = g.MeasureString(text, font);
                     using (SolidBrush wb = new SolidBrush(Color.White))
-                        g.DrawString(text, font, wb, pad + icon + pad, (h - ts.Height) / 2f);
+                        g.DrawString(text, font, wb, pad + icon + pad / 2, (h - ts.Height) / 2f);
                 }
                 return bmp;
             }
@@ -2151,7 +2151,13 @@ namespace KeyHop
             }
 
             bool switched = color.ToArgb() == green.ToArgb() || color.ToArgb() == orange.ToArgb();
-            if (Config.ShowBadge && switched) Badge.Show(color, text); else Badge.Hide();
+            // 화면 구석 표시는 짧게: 무엇이 넘어가 있는지만
+            string shortText;
+            if (Config.IsLaptop)
+                shortText = laptop.PcMouse ? "PC 마우스" : laptop.KbRemote && laptop.PtrRemote ? "키보드·트랙패드" : laptop.KbRemote ? "키보드" : "트랙패드";
+            else
+                shortText = pcMouse.Active ? "마우스→노트북" : server.MacState == 3 ? "키보드·트랙패드" : server.MacState == 1 ? "키보드" : "트랙패드";
+            if (Config.ShowBadge && switched) Badge.Show(color, shortText); else Badge.Hide();
         }
 
         public static bool AutoStartEnabled()

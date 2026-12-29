@@ -576,13 +576,13 @@ final class Badge {
 
         for screen in NSScreen.screens {
             let label = NSTextField(labelWithString: text)
-            label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             label.textColor = .white
             label.sizeToFit()
-            let h: CGFloat = 38, pad: CGFloat = 6, iconSize: CGFloat = 26
-            let w = pad + iconSize + 7 + label.frame.width + 14
+            let h: CGFloat = 28, pad: CGFloat = 4, iconSize: CGFloat = 20
+            let w = pad + iconSize + 5 + label.frame.width + 10
             let vf = screen.visibleFrame
-            let frame = NSRect(x: vf.maxX - w - 14, y: vf.minY + 14, width: w, height: h)
+            let frame = NSRect(x: vf.maxX - w - 10, y: vf.minY + 10, width: w, height: h)
             let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
             panel.isOpaque = false
@@ -601,7 +601,7 @@ final class Badge {
             let icon = NSImageView(frame: NSRect(x: pad, y: (h - iconSize) / 2, width: iconSize, height: iconSize))
             icon.image = NSApp.applicationIconImage
             icon.imageScaling = .scaleProportionallyUpOrDown
-            label.setFrameOrigin(NSPoint(x: pad + iconSize + 7, y: (h - label.frame.height) / 2))
+            label.setFrameOrigin(NSPoint(x: pad + iconSize + 5, y: (h - label.frame.height) / 2))
             bg.addSubview(icon)
             bg.addSubview(label)
             panel.contentView = bg
@@ -1271,11 +1271,11 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     func updateUI() {
         var switchedParts: [String] = []
-        if kbRemote { switchedParts.append("키보드 → PC") }
-        if ptrRemote { switchedParts.append("트랙패드 → PC") }
-        if pcMouse { switchedParts.append("PC 마우스 → 맥북") }
+        if kbRemote { switchedParts.append("키보드") }
+        if ptrRemote { switchedParts.append("트랙패드") }
+        if pcMouse { switchedParts.append("PC 마우스") }
         badgeItem.state = settings.showBadge ? .on : .off
-        badge.update(settings.showBadge && !switchedParts.isEmpty ? switchedParts.joined(separator: ", ") : nil)
+        badge.update(settings.showBadge && !switchedParts.isEmpty ? switchedParts.joined(separator: "·") + (kbRemote || ptrRemote ? " → PC" : "") : nil)
 
         var title = kbRemote ? "⌨ PC" : "⌨ Mac"
         if ptrRemote { title += " 🖱→PC" }
