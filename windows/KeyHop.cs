@@ -1008,6 +1008,23 @@ namespace KeyHop
             return head;
         }
 
+        static Image blank;
+
+        // 눈을 지운 머리 (화면 구석 캐릭터용: 눈은 표정에 따라 직접 그린다)
+        public static Image Blank()
+        {
+            if (blank == null)
+            {
+                try
+                {
+                    using (Stream st = typeof(Logo).Assembly.GetManifestResourceStream("KeyHop.head-blank.png"))
+                        if (st != null) blank = Image.FromStream(st);
+                }
+                catch { }
+            }
+            return blank;
+        }
+
         public static Bitmap Render(int size, Color color)
         {
             Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -1147,12 +1164,12 @@ namespace KeyHop
                     windows[i].SetImage(bmp, positions[i].X, positions[i].Y);
         }
 
-        // 한 장면: 머리가 위아래로 둥실거리며 살짝 갸웃하고, 머리 위 무선 표시가 차례로 켜진다
+        // 한 장면: 머리가 둥실거리며 갸웃하고, 눈이 깜빡이거나 웃고, 머리 위 무선 표시가 차례로 켜진다
         static Bitmap Frame(double t)
         {
             int size = (int)(84 * scale);
             Bitmap bmp = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-            Image head = Logo.Head();
+            Image head = Logo.Blank();
             if (head == null) return bmp;
             using (Graphics g = Graphics.FromImage(bmp))
             {
@@ -1165,7 +1182,37 @@ namespace KeyHop
                 float tilt = (float)Math.Sin(t * 2 * Math.PI / 3.6) * 4f;
                 g.TranslateTransform(size / 2f, size * 0.62f + bob);
                 g.RotateTransform(tilt);
-                g.DrawImage(head, -hw / 2 - 5 * scale, -hh / 2, hw, hh);
+                float hx = -hw / 2 - 5 * scale, hy = -hh / 2;
+                g.DrawImage(head, hx, hy, hw, hh);
+
+                // 눈: 평소엔 동그란 눈, 가끔 깜빡이고, 가끔 웃는 눈(^ ^)
+                double e = t % 7.0;
+                bool happy = e >= 4.2 && e < 5.6;
+                double open = 1;
+                foreach (double at in new double[] { 2.6, 6.4 })
+                    if (e >= at && e < at + 0.2) open = Math.Max(0.12, Math.Abs(e - at - 0.1) / 0.1);
+                Color eyeColor = Color.FromArgb(255, 186, 58);
+                float rx = hw * 0.061f, ry = hw * 0.087f;
+                foreach (float fx in new float[] { 0.333f, 0.644f })
+                {
+                    float ex = hx + hw * fx, ey = hy + hh * 0.47f;
+                    if (happy)
+                    {
+                        using (Pen ep = new Pen(eyeColor, hw * 0.045f))
+                        {
+                            ep.StartCap = LineCap.Round; ep.EndCap = LineCap.Round;
+                            g.DrawArc(ep, ex - rx * 1.15f, ey - ry * 0.55f, rx * 2.3f, ry * 1.5f, 200f, 140f);
+                        }
+                    }
+                    else
+                    {
+                        float r2 = ry * (float)open;
+                        using (SolidBrush glow = new SolidBrush(Color.FromArgb(55, eyeColor)))
+                            g.FillEllipse(glow, ex - rx * 1.3f, ey - r2 * 1.25f, rx * 2.6f, r2 * 2.5f);
+                        using (SolidBrush eb = new SolidBrush(eyeColor))
+                            g.FillEllipse(eb, ex - rx, ey - r2, rx * 2, r2 * 2);
+                    }
+                }
 
                 Color orange = Color.FromArgb(247, 140, 30);
                 float cx = hw * 0.26f, cy = -hh / 2 - 6 * scale;

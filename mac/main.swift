@@ -567,7 +567,7 @@ final class Badge {
     private var panels: [NSPanel] = []
     private var shown: String? = nil
     private lazy var headImage: NSImage = {
-        if let url = Bundle.main.url(forResource: "head", withExtension: "png"),
+        if let url = Bundle.main.url(forResource: "head-blank", withExtension: "png"),
            let img = NSImage(contentsOf: url) { return img }
         return NSApp.applicationIconImage
     }()
@@ -608,6 +608,54 @@ final class Badge {
             head.contents = headImage
             head.contentsGravity = .resizeAspect
             body.addSublayer(head)
+
+            // 눈: 평소엔 동그란 눈, 가끔 깜빡이고, 가끔 웃는 눈(^ ^). 7초 주기.
+            let eyeColor = NSColor(calibratedRed: 1.0, green: 0.73, blue: 0.23, alpha: 1).cgColor
+            let rx = hw * 0.061, ry = hw * 0.087
+            let period = 7.0
+            for fx in [CGFloat(0.333), 0.644] {
+                let center = CGPoint(x: head.frame.minX + hw * fx, y: head.frame.maxY - hh * 0.47)
+                // 동그란 눈
+                let eye = CAShapeLayer()
+                eye.frame = CGRect(x: center.x - rx, y: center.y - ry, width: rx * 2, height: ry * 2)
+                eye.path = CGPath(ellipseIn: eye.bounds, transform: nil)
+                eye.fillColor = eyeColor
+                eye.shadowColor = eyeColor
+                eye.shadowOpacity = 0.8
+                eye.shadowRadius = 2
+                eye.shadowOffset = .zero
+                let blink = CAKeyframeAnimation(keyPath: "transform.scale.y")
+                blink.values = [1, 1, 0.12, 1, 1, 0.12, 1, 1]
+                blink.keyTimes = [0, 2.6, 2.7, 2.8, 6.4, 6.5, 6.6, 7.0].map { NSNumber(value: $0 / period) }
+                blink.duration = period
+                blink.repeatCount = .infinity
+                eye.add(blink, forKey: "blink")
+                let hide = CAKeyframeAnimation(keyPath: "opacity")
+                hide.values = [1, 1, 0, 0, 1, 1]
+                hide.keyTimes = [0, 4.15, 4.2, 5.6, 5.65, 7.0].map { NSNumber(value: $0 / period) }
+                hide.duration = period
+                hide.repeatCount = .infinity
+                eye.add(hide, forKey: "hide")
+                body.addSublayer(eye)
+                // 웃는 눈
+                let smile = CAShapeLayer()
+                let sp = CGMutablePath()
+                sp.addArc(center: CGPoint(x: center.x, y: center.y - ry * 0.35), radius: rx * 1.15,
+                          startAngle: CGFloat.pi * 0.12, endAngle: CGFloat.pi * 0.88, clockwise: false)
+                smile.path = sp
+                smile.strokeColor = eyeColor
+                smile.fillColor = nil
+                smile.lineWidth = hw * 0.045
+                smile.lineCap = .round
+                smile.opacity = 0
+                let showSmile = CAKeyframeAnimation(keyPath: "opacity")
+                showSmile.values = [0, 0, 1, 1, 0, 0]
+                showSmile.keyTimes = [0, 4.15, 4.2, 5.6, 5.65, 7.0].map { NSNumber(value: $0 / period) }
+                showSmile.duration = period
+                showSmile.repeatCount = .infinity
+                smile.add(showSmile, forKey: "show")
+                body.addSublayer(smile)
+            }
 
             // 머리 위 무선 표시: 점은 항상, 호는 차례로 켜졌다 꺼진다
             let c = CGPoint(x: size / 2 + hw * 0.26, y: 10 + hh + 6)

@@ -1,6 +1,7 @@
 # 캐릭터 원본(assets/if-robot.png)에서 아이콘 파일들을 만든다.
 #   windows/keyhop.ico  실행 파일·설치 파일 아이콘
 #   windows/head.png    트레이 아이콘에 쓰는 머리 그림 (실행 파일에 포함)
+#   windows/head-blank.png, mac/head-blank.png  눈을 지운 머리 (화면 구석 캐릭터용)
 #   mac/AppIcon.png     맥 앱 아이콘 (둘레 여백 포함)
 #   docs/icon.png       README 용
 # 원본의 주황 구슬 안테나는 빼고, 그 자리에 무선(와이파이) 표시를 그린다.
@@ -71,6 +72,26 @@ $hb = New-Object Drawing.Bitmap 256, ([int](256 * $head.Height / $head.Width))
 $g = New-Graphics $hb
 $g.DrawImage($src, (New-Object Drawing.Rectangle 0, 0, $hb.Width, $hb.Height), $head, [Drawing.GraphicsUnit]::Pixel)
 $g.Dispose(); $hb.Save((Join-Path $root 'windows\head.png'))
+
+# 눈을 지운 머리 그림 (화면 구석 캐릭터는 눈을 프로그램이 그려서 표정을 바꾼다)
+# 눈 자리의 각 줄을 양옆 화면 색으로 이어 칠한다.
+$blank = $src.Clone((New-Object Drawing.Rectangle 0, 0, $src.Width, $src.Height), [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$k = $src.Width / 1024.0
+foreach ($eye in @(@(318, 456), @(551, 689))) {
+  $x0 = [int]($eye[0] * $k); $x1 = [int]($eye[1] * $k)
+  for ($y = [int](472 * $k); $y -le [int](648 * $k); $y++) {
+    $ca = $blank.GetPixel($x0 - 1, $y); $cb = $blank.GetPixel($x1 + 1, $y)
+    for ($x = $x0; $x -le $x1; $x++) {
+      $f = ($x - $x0 + 1) / ($x1 - $x0 + 2)
+      $blank.SetPixel($x, $y, [Drawing.Color]::FromArgb(255, [int]($ca.R + ($cb.R - $ca.R) * $f), [int]($ca.G + ($cb.G - $ca.G) * $f), [int]($ca.B + ($cb.B - $ca.B) * $f)))
+    }
+  }
+}
+$hb2 = New-Object Drawing.Bitmap 256, ([int](256 * $head.Height / $head.Width))
+$g = New-Graphics $hb2
+$g.DrawImage($blank, (New-Object Drawing.Rectangle 0, 0, $hb2.Width, $hb2.Height), $head, [Drawing.GraphicsUnit]::Pixel)
+$g.Dispose(); $hb2.Save((Join-Path $root 'windows\head-blank.png')); $hb2.Save((Join-Path $root 'mac\head-blank.png'))
+"head bounds: $head"
 
 # .ico (PNG 를 담은 여러 크기)
 $sizes = 16, 20, 24, 32, 40, 48, 64, 128, 256
