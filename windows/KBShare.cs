@@ -643,10 +643,36 @@ namespace KBShare
         readonly Config cfg;
         public event Action StateChanged;
         public event Action<int> PcMouseRequested; // 0 끄기, 1 켜기, 2 전환
+        // 인증된 연결들. 가장 최근에 입력을 보낸 연결이 맨 뒤에 있고, 그것이 '현재' 연결이다.
+        // (맥북과 Windows 노트북이 동시에 붙어 있을 수 있다)
+        readonly List<Session> sessions = new List<Session>();
         volatile Session current;
         public string Error;
 
         public Server(Config cfg) { this.cfg = cfg; }
+
+        public object Current { get { return current; } }
+
+        void Activate(Session s)
+        {
+            lock (sessions)
+            {
+                if (current == s) return;
+                sessions.Remove(s);
+                sessions.Add(s);
+                current = s;
+            }
+            Notify();
+        }
+
+        void Remove(Session s)
+        {
+            lock (sessions)
+            {
+                sessions.Remove(s);
+                current = sessions.Count > 0 ? sessions[sessions.Count - 1] : null;
+            }
+        }
 
         public bool Connected { get { return current != null; } }
         public string Peer { get { Session s = current; return s == null ? null : s.Peer; } }
@@ -741,13 +767,14 @@ namespace KBShare
                     if (!authed)
                     {
                         authed = true;
-                        current = sess;
+                        Activate(sess);
                         Session live = sess;
                         // 맥북 쪽이 연결 끊김을 빨리 알아채도록 1초마다 신호를 보낸다
                         ping = new System.Threading.Timer(delegate(object st) { live.Send(Msg.Ping, new byte[0]); }, null, 0, 1000);
                         Log.Write("연결됨: " + peer);
                         Notify();
                     }
+                    if (m[0] != Msg.Ping) Activate(sess);
 
                     switch (m[0])
                     {
@@ -806,7 +833,7 @@ namespace KBShare
                     // 키·버튼이 눌린 채로 남지 않게
                     Injector.ReleaseKeys();
                     Injector.ReleaseButtons();
-                    if (current == sess) current = null;
+                    Remove(sess);
                     Notify();
                 }
             }
@@ -1660,6 +1687,9 @@ namespace KBShare
         SettingsForm settings;
         IntPtr iconHandle = IntPtr.Zero;
         bool hotkeyRegistered;
+        object pmTarget;       // 마우스를 보내고 있는 상대 연결
+        System.Windows.Forms.Timer hotkeyRetry;
+        int hotkeyRetries;
 
         public TrayApp(Config cfg, string dir)
         {
@@ -1740,7 +1770,16 @@ namespace KBShare
                     try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(mode); }); } catch { }
                 };
                 ui.Hotkey += delegate { SetPcMouse(2); };
-                RegisterHotkey();
+                if (!RegisterHotkey())
+                {
+                    hotkeyRetry = new System.Windows.Forms.Timer();
+                    hotkeyRetry.Interval = 2000;
+                    hotkeyRetry.Tick += delegate
+                    {
+                        if (RegisterHotkey() || ++hotkeyRetries >= 15) hotkeyRetry.Stop();
+                    };
+                    hotkeyRetry.Start();
+                }
                 Refresh();
                 server.Start();
             }
@@ -1805,7 +1844,8 @@ namespace KBShare
         // ---- 데스크탑 역할
         void OnServerState()
         {
-            if (!server.Connected && pcMouse.Active) pcMouse.Stop(); // 연결이 끊기면 마우스를 이 PC 로 되돌린다
+            // 마우스를 보내던 상대가 끊기거나 바뀌면 마우스를 이 PC 로 되돌린다
+            if (pcMouse.Active && server.Current != pmTarget) pcMouse.Stop();
             Refresh();
         }
 
@@ -1815,6 +1855,7 @@ namespace KBShare
             bool want = mode == 2 ? !pcMouse.Active : mode == 1;
             if (want)
             {
+                pmTarget = server.Current;
                 if (!pcMouse.Start()) System.Media.SystemSounds.Beep.Play();
             }
             else pcMouse.Stop();
