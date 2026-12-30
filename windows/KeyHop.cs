@@ -136,6 +136,7 @@ namespace KeyHop
         public byte[] PeerKey = new byte[0];
         public bool LinkPointer;
         public bool ShowBadge = true;
+        public bool KbFollow = true;       // 노트북 역할: 키보드가 데스크탑 마우스를 따라간다
         // 데스크탑 역할: 마우스를 화면 끝으로 넘기면 노트북으로 이동
         public bool EdgeEnabled;
         public int EdgeMonitor;            // Screen.AllScreens 의 순번
@@ -190,6 +191,7 @@ namespace KeyHop
             if (o.ContainsKey("peer_key")) c.PeerKey = Unhex(Convert.ToString(o["peer_key"]));
             if (o.ContainsKey("link_pointer")) c.LinkPointer = Convert.ToBoolean(o["link_pointer"]);
             if (o.ContainsKey("show_badge")) c.ShowBadge = Convert.ToBoolean(o["show_badge"]);
+            if (o.ContainsKey("kb_follow")) c.KbFollow = Convert.ToBoolean(o["kb_follow"]);
             if (o.ContainsKey("edge_enabled")) c.EdgeEnabled = Convert.ToBoolean(o["edge_enabled"]);
             if (o.ContainsKey("edge_monitor")) c.EdgeMonitor = Math.Max(0, Convert.ToInt32(o["edge_monitor"]));
             if (o.ContainsKey("edge_side")) c.EdgeSide = Math.Min(3, Math.Max(0, Convert.ToInt32(o["edge_side"])));
@@ -235,6 +237,7 @@ namespace KeyHop
             sb.Append("  \"peer_key\": \"" + Hex(PeerKey) + "\",\r\n");
             sb.Append("  \"link_pointer\": " + (LinkPointer ? "true" : "false") + ",\r\n");
             sb.Append("  \"show_badge\": " + (ShowBadge ? "true" : "false") + ",\r\n");
+            sb.Append("  \"kb_follow\": " + (KbFollow ? "true" : "false") + ",\r\n");
             sb.Append("  \"edge_enabled\": " + (EdgeEnabled ? "true" : "false") + ",\r\n");
             sb.Append("  \"edge_monitor\": " + EdgeMonitor + ",\r\n");
             sb.Append("  \"edge_side\": " + EdgeSide + ",\r\n");
@@ -1791,6 +1794,8 @@ namespace KeyHop
             if (on && capture.Active) SetPointer(false);
             PcMouse = on;
             if (!on) { Injector.ReleaseButtons(); Injector.ReleaseKeys(); edgeSide = -1; }
+            // 키보드가 마우스를 따라간다: 마우스가 이 노트북에 오면 키보드도 여기, 데스크탑으로 가면 키보드도 데스크탑
+            if (cfg.KbFollow && client.Connected) SetKeyboard(!on);
             Log.Write(on ? "데스크탑 마우스 -> 노트북 시작" : "데스크탑 마우스 -> 노트북 종료");
             Raise();
         }
@@ -2375,6 +2380,18 @@ namespace KeyHop
                 items.Add(toggleItems[0]);
             }
             items.Add(new MenuItem("-"));
+            if (cfg.IsLaptop)
+            {
+                MenuItem followItem = new MenuItem("키보드가 데스크탑 마우스를 따라가기");
+                followItem.Checked = cfg.KbFollow;
+                followItem.Click += delegate
+                {
+                    cfg.KbFollow = !cfg.KbFollow;
+                    followItem.Checked = cfg.KbFollow;
+                    cfg.Save();
+                };
+                items.Add(followItem);
+            }
             MenuItem badgeItem = new MenuItem("원격 조작 중일 때 화면 구석에 캐릭터 표시");
             badgeItem.Checked = cfg.ShowBadge;
             badgeItem.Click += delegate

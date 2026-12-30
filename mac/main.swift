@@ -160,6 +160,7 @@ final class Settings {
     var linkPointer = false     // 키보드 전환 시 트랙패드도 함께
     var pointerSpeed = 1.0
     var showBadge = true        // 전환되어 있는 동안 화면 구석에 상태 표시
+    var kbFollow = true         // 키보드가 PC 마우스를 따라간다
 
     var isPaired: Bool { return !hosts.isEmpty && key.count == 32 }
 
@@ -191,6 +192,7 @@ final class Settings {
         }
         if let b = o["linkPointer"] as? Bool { linkPointer = b }
         if let b = o["showBadge"] as? Bool { showBadge = b }
+        if let b = o["kbFollow"] as? Bool { kbFollow = b }
         if let s = o["pointerSpeed"] as? Double, s > 0.1, s < 10 { pointerSpeed = s }
     }
 
@@ -202,6 +204,7 @@ final class Settings {
             "hotkeys": hotkeys.map { $0.toDict() },
             "linkPointer": linkPointer,
             "showBadge": showBadge,
+            "kbFollow": kbFollow,
             "pointerSpeed": pointerSpeed,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
@@ -1131,6 +1134,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     let keyInjector = KeyInjector()
     var statusItem: NSStatusItem!
     var badgeItem: NSMenuItem!
+    var followItem: NSMenuItem!
     var updateItem: NSMenuItem!
     let updater = Updater()
     var updateBusy = false
@@ -1186,6 +1190,9 @@ final class Controller: NSObject, NSApplicationDelegate {
             actionItems.append(item)
         }
         menu.addItem(NSMenuItem.separator())
+        followItem = NSMenuItem(title: "키보드가 PC 마우스를 따라가기", action: #selector(toggleFollow), keyEquivalent: "")
+        followItem.target = self
+        menu.addItem(followItem)
         badgeItem = NSMenuItem(title: "원격 조작 중일 때 화면 구석에 캐릭터 표시", action: #selector(toggleBadge), keyEquivalent: "")
         badgeItem.target = self
         menu.addItem(badgeItem)
@@ -1259,6 +1266,8 @@ final class Controller: NSObject, NSApplicationDelegate {
                 injector.releaseAll()
                 keyInjector.releaseAll()
             }
+            // 키보드가 마우스를 따라간다: 마우스가 맥북에 오면 키보드도 맥북, PC 로 가면 키보드도 PC
+            if settings.kbFollow && connected && keyTap != nil { setKeyboard(!on, sound: false) }
             NSSound(named: on ? "Tink" : "Pop")?.play()
             updateUI()
         case Msg.mouseMove:
@@ -1697,6 +1706,12 @@ final class Controller: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    @objc func toggleFollow() {
+        settings.kbFollow.toggle()
+        settings.save()
+        updateUI()
+    }
+
     @objc func toggleBadge() {
         settings.showBadge.toggle()
         settings.save()
@@ -1705,6 +1720,7 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     func updateUI() {
         badgeItem.state = settings.showBadge ? .on : .off
+        followItem.state = settings.kbFollow ? .on : .off
         badge.update(settings.showBadge && pcMouse)
 
         var title = kbRemote ? "⌨ PC" : "⌨ Mac"
