@@ -167,7 +167,7 @@ PC 의 `%APPDATA%\KeyHop\config.json` 의 `modifiers` 에서 바꿀 수 있습�
 바꾼 뒤 프로그램을 다시 실행하세요.
 사용할 수 있는 값: `lctrl` `rctrl` `lalt` `ralt` `lwin` `rwin` `lshift` `rshift` `caps` `hangul` `hanja` `none`
 
-한/A 키는 PC 트레이 메뉴의 **맥 단축키 변환 → 한/A (Caps Lock) 키 → 한/영**을 끄면 Caps Lock 으로 동작합니다. 키보드가 PC 로 가 있는 동안에는 이 키를 눌러도 맥북의 한/영 상태는 바뀌지 않습니다.
+대문자 고정(Caps Lock)은 **Shift + 한/A** 입니다. 한/A 키는 PC 트레이 메뉴의 **맥 단축키 변환 → 한/A 키 → 한/영**을 끄면 Caps Lock 으로 동작합니다. 키보드가 PC 로 가 있는 동안에는 이 키를 눌러도 맥북의 한/영 상태는 바뀌지 않습니다.
 
 음량·재생 키는 맥북 메뉴의 **추가 기능 → 음량·재생 키도 PC 로 보내기**로 끌 수 있습니다 (끄면 맥북의 음량이 바뀝니다). 밝기 키는 항상 맥북에서 동작합니다.
 

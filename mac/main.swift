@@ -903,6 +903,13 @@ final class KeyInjector {
         if printScreenDown { return }   // 키 반복
         printScreenDown = true
         let key: CGKeyCode = flags & 0x20000 != 0 ? 21 : 20
+        // Shift+PrtSc: PC 에서 Shift 를 아직 누르고 있어도 맥북에서는 뗀 것으로 해 둔다.
+        // 영역을 끄는 동안 Shift 가 눌려 있으면 macOS 가 한 방향으로만 늘리기 때문이다.
+        for k in Array(down) where modifierMask[k] == 0x20000 {
+            down.remove(k)
+            flags &= ~0x20000
+            post(k, false, flags: flags, modifier: true)
+        }
         post(key, true, flags: 0x120000)
         post(key, false, flags: 0x120000)
     }

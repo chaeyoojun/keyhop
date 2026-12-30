@@ -901,6 +901,8 @@ namespace KeyHop
             if (code == 0) return;
             lock (Gate)
             {
+                // 한/A 키를 한/영으로 쓰는 동안에는 Shift 와 함께 누르면 Caps Lock (대문자 고정) 이다
+                if (macCode == 57 && code == (KeyMap.Vk | 0x15) && (MacMods.Contains(56) || MacMods.Contains(60))) code = 0x3A;
                 DateTime now = DateTime.UtcNow;
                 if ((now - lastTap).TotalMilliseconds < 250) return;
                 lastTap = now;
@@ -3200,7 +3202,7 @@ namespace KeyHop
             {
                 // 맥북 키보드로 누른 맥 단축키를 Windows 의 키로 바꾸는 항목들
                 MenuItem scMenu = new MenuItem("맥 단축키 변환");
-                scMenu.MenuItems.Add(Toggle("한/A (Caps Lock) 키 → 한/영",
+                scMenu.MenuItems.Add(Toggle("한/A 키 → 한/영 (Shift+한/A 는 Caps Lock)",
                     delegate { return cfg.Modifiers.ContainsKey("caps") && cfg.Modifiers["caps"] == "hangul"; },
                     delegate(bool v)
                     {
