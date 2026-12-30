@@ -45,8 +45,28 @@ if [ -n "$KEYHOP_SIGN_P12" ]; then
   security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
   SIGN_ID="$(security find-identity -p codesigning "$KC" | awk '$2 ~ /^[0-9A-F]{40}$/ {print $2; exit}')"
   if [ -z "$SIGN_ID" ]; then echo "서명 인증서를 읽을 수 없습니다 (KEYHOP_SIGN_P12 / KEYHOP_SIGN_PASSWORD 확인)"; exit 1; fi
+  # codesign 은 키체인 검색 목록에 있는 키체인에서만 인증서를 찾는 경우가 있다 (--keychain 만으로는
+  # "no identity found"). 서명하는 동안만 목록 맨 앞에 넣고, 끝나면 원래 목록으로 되돌린다.
+  security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//' > build/keychains.txt
+  restore_keychains() {
+    OLDIFS="$IFS"; IFS='
+'
+    set -- $(cat build/keychains.txt)
+    IFS="$OLDIFS"
+    security list-keychains -d user -s "$@"
+    rm -f build/keychains.txt
+    security delete-keychain "$KC" 2>/dev/null || true
+  }
+  trap restore_keychains EXIT
+  (
+    IFS='
+'
+    set -- $(cat build/keychains.txt)
+    security list-keychains -d user -s "$KC" "$@"
+  )
   codesign --force --keychain "$KC" --timestamp=none --sign "$SIGN_ID" "$APP"
-  security delete-keychain "$KC"
+  restore_keychains
+  trap - EXIT
   echo "서명: 고정 인증서 ($SIGN_ID)"
 else
   codesign --force --sign - "$APP"
