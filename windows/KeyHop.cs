@@ -763,6 +763,9 @@ namespace KeyHop
             return lifted;
         }
 
+        // 단축키 때문에 PC 에서 떼어 두었지만 맥북에서는 아직 누르고 있는 수정 키
+        static readonly List<int> Pending = new List<int>();
+
         static void Chord(MacShortcut sc)
         {
             // 글자를 다루는 단축키(줄·단어 이동)는 맥북에서 수정 키를 아직 누르고 있으므로 끝난 뒤 다시 눌러 둔다
@@ -773,7 +776,13 @@ namespace KeyHop
             List<int> lifted = Lift(sc, !restore);
             foreach (int c in sc.Out) Send(c, true);
             for (int i = sc.Out.Length - 1; i >= 0; i--) Send(sc.Out[i], false);
-            if (!restore) return;
+            if (!restore)
+            {
+                // 맥북에서 수정 키를 계속 누른 채 다음 키를 누르면(⌘ 을 누른 채 캡처하고 바로 V) 그때 다시 눌러 준다
+                Pending.Clear();
+                Pending.AddRange(lifted);
+                return;
+            }
             bool mask = false;
             foreach (int c in lifted) { Send(c, true); mask |= IsAltOrWin(c); }
             if (mask) Mask();
@@ -785,6 +794,7 @@ namespace KeyHop
             if (IsMacModifier(macCode))
             {
                 if (down) MacMods.Add(macCode); else MacMods.Remove(macCode);
+                Pending.Remove(KeyMap.Lookup(macCode));   // 뗐거나 새로 눌렀으면 더 챙길 필요가 없다
                 if (swapOut != 0 && (MacModMask() & swapMods) != swapMods)
                 {
                     Send(swapOut, false);
@@ -795,6 +805,14 @@ namespace KeyHop
             if (!down) return ChordKeys.Remove(macCode);
 
             MacShortcut sc = MacShortcuts.Find(MacModMask(), macCode);
+            if (Pending.Count > 0 && !ChordKeys.Contains(macCode))
+            {
+                // 떼어 둔 수정 키를 다시 누른다. 다른 단축키가 이어지면 그쪽이 알아서 떼고,
+                // Esc 는 캡처 화면 등을 닫는 키라 수정 키 없이 보낸다.
+                if (sc == null && macCode != 53)
+                    foreach (int c in Pending) { Send(c, true); Down.Add(c); }
+                if (macCode != 53) Pending.Clear();
+            }
             if (ChordKeys.Contains(macCode))
             {
                 if (sc != null && sc.Kind == 0 && sc.Repeat) Chord(sc); // 키 반복
@@ -920,6 +938,7 @@ namespace KeyHop
                 foreach (int code in Down) Send(code, false);
                 Down.Clear();
                 MacMods.Clear();
+                Pending.Clear();
                 ChordKeys.Clear();
                 if (swapOut != 0) { Send(swapOut, false); swapOut = 0; }
             }
