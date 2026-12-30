@@ -771,14 +771,18 @@ final class PointerInjector {
 
     /// dy, dx 는 Windows 휠 단위 (한 칸 = 120)
     func scroll(dy: Int, dx: Int) {
-        scrollAccY += Double(dy) / 120.0 * 48.0
-        scrollAccX += -Double(dx) / 120.0 * 48.0   // 가로 방향은 부호가 반대
+        // 실제 마우스 휠처럼 "줄" 단위로 보낸다. 픽셀 단위는 트랙패드로 취급되어, 릴스처럼
+        // 한 화면씩 넘어가는 페이지에서 한 칸 굴리면 조금 움직였다가 제자리로 돌아온다.
+        // 한 칸 = 3줄, 한 줄 = 16픽셀이라 일반 앱에서의 이동량(48픽셀)은 그대로다.
+        scrollAccY += Double(dy) / 120.0 * 3.0
+        scrollAccX += -Double(dx) / 120.0 * 3.0   // 가로 방향은 부호가 반대
         let py = Int(scrollAccY.rounded(.towardZero))
         let px = Int(scrollAccX.rounded(.towardZero))
         scrollAccY -= Double(py)
         scrollAccX -= Double(px)
         guard py != 0 || px != 0 else { return }
-        guard let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+        source?.pixelsPerLine = 16
+        guard let e = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2,
                               wheel1: Int32(py), wheel2: Int32(px), wheel3: 0) else { return }
         e.setIntegerValueField(.eventSourceUserData, value: injectedMark)
         e.post(tap: .cghidEventTap)
