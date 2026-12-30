@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build app and dmg
+        env:
+          KEYHOP_SIGN_P12: ${{ secrets.KEYHOP_SIGN_P12 }}
+          KEYHOP_SIGN_PASSWORD: ${{ secrets.KEYHOP_SIGN_PASSWORD }}
         run: |
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then export KEYHOP_VERSION="${GITHUB_REF_NAME#v}"; fi
           sh mac/build.sh release

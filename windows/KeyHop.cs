@@ -154,6 +154,24 @@ namespace KeyHop
         }
     }
 
+    // 노트북 역할: 연결 코드로 저장해 둔 데스크탑 하나 (만든 뒤에는 바꾸지 않는다)
+    sealed class Peer
+    {
+        public readonly string Name;         // 연결 코드의 첫 주소에서 딴 이름 (예: MYPC)
+        public readonly List<string> Hosts;
+        public readonly int Port;
+        public readonly byte[] Key;
+
+        public Peer(List<string> hosts, int port, byte[] key)
+        {
+            Hosts = hosts; Port = port; Key = key;
+            string first = hosts.Count > 0 ? hosts[0] : "";
+            Name = first.EndsWith(".local") ? first.Substring(0, first.Length - 6) : first;
+        }
+
+        public bool Valid { get { return Hosts.Count > 0 && Hosts[0].Length > 0 && Port > 0 && Port < 65536 && Key.Length == 32; } }
+    }
+
     sealed class Config
     {
         public string FilePath;
@@ -163,10 +181,11 @@ namespace KeyHop
         public uint PmHotkeyMods = 3;      // Ctrl+Alt
         public uint PmHotkeyVk = 0x4D;     // M
 
-        // 노트북 역할: 접속할 데스크탑 정보와 단축키
-        public List<string> PeerHosts = new List<string>();
-        public int PeerPort = 24900;
-        public byte[] PeerKey = new byte[0];
+        // 노트북 역할: 접속할 데스크탑(최대 3대)과 단축키.
+        // 목록은 고치지 않고 통째로 바꿔 끼운다 (접속 스레드가 읽는다).
+        public const int MaxPeers = 3;
+        public volatile List<Peer> Peers = new List<Peer>();
+        public volatile int PeerSelected = -1;   // 이 순번의 데스크탑에만 붙는다. -1 이면 저장된 데스크탑을 차례로 찾는다
         public bool LinkPointer;
         public bool ShowBadge = true;
         public bool KbFollow = true;       // 노트북 역할: 키보드가 데스크탑 마우스를 따라간다
@@ -176,6 +195,7 @@ namespace KeyHop
         public int EdgeSide = 1;           // 노트북이 그 모니터의 어느 쪽에 있는지: 0 왼쪽, 1 오른쪽, 2 위, 3 아래
         public bool PmKeyboard = true;     // 마우스가 노트북에 가 있는 동안 이 PC 의 키보드도 노트북으로      // 전환되어 있는 동안 화면 구석에 상태 표시
         // 추가 기능
+        public bool CapsMigrated;          // 한/A(Caps Lock) 키의 기본값을 한/영으로 바꾸는 일을 이미 했는지
         public bool Clipboard = true;      // 입력이 넘어갈 때 클립보드도 넘긴다
         public bool LockTogether = true;   // 화면을 잠그면 상대 기기도 잠근다
         public bool KeepAwake = true;      // 입력을 보내는 동안 잠들지 않는다
@@ -190,7 +210,32 @@ namespace KeyHop
         };
 
         public bool IsLaptop { get { return Role == "laptop"; } }
-        public bool Paired { get { return PeerHosts.Count > 0 && PeerKey.Length == 32; } }
+        public bool Paired { get { return Peers.Count > 0; } }
+
+        // 접속을 시도할 곳들 (데스크탑, 주소). 데스크탑을 골라 두었으면 그것만, 아니면 저장된 것을 모두 차례로.
+        public List<KeyValuePair<Peer, string>> Targets()
+        {
+            List<Peer> peers = Peers;
+            int sel = PeerSelected;
+            List<KeyValuePair<Peer, string>> list = new List<KeyValuePair<Peer, string>>();
+            for (int i = 0; i < peers.Count; i++)
+            {
+                if (sel >= 0 && sel < peers.Count && sel != i) continue;
+                foreach (string h in peers[i].Hosts) list.Add(new KeyValuePair<Peer, string>(peers[i], h));
+            }
+            return list;
+        }
+
+        public void RemovePeer(int index)
+        {
+            List<Peer> peers = new List<Peer>(Peers);
+            if (index < 0 || index >= peers.Count) return;
+            peers.RemoveAt(index);
+            int sel = PeerSelected;
+            PeerSelected = sel == index ? -1 : sel > index ? sel - 1 : sel;
+            Peers = peers;
+            Save();
+        }
         public Dictionary<string, string> Modifiers = DefaultModifiers();
 
         public static Dictionary<string, string> DefaultModifiers()
@@ -204,7 +249,7 @@ namespace KeyHop
             m["rctrl"] = "rctrl";
             m["lshift"] = "lshift";
             m["rshift"] = "rshift";
-            m["caps"] = "caps";
+            m["caps"] = "hangul";   // 맥북의 한/A 키
             return m;
         }
 
@@ -216,6 +261,7 @@ namespace KeyHop
             {
                 c.Key = new byte[32];
                 using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(c.Key);
+                c.CapsMigrated = true;
                 c.Save();
                 return c;
             }
@@ -227,8 +273,36 @@ namespace KeyHop
             if (o.ContainsKey("pc_mouse_hotkey_mods")) c.PmHotkeyMods = Convert.ToUInt32(o["pc_mouse_hotkey_mods"]);
             if (o.ContainsKey("pc_mouse_hotkey_vk")) c.PmHotkeyVk = Convert.ToUInt32(o["pc_mouse_hotkey_vk"]);
             if (o.ContainsKey("role") && Convert.ToString(o["role"]) == "laptop") c.Role = "laptop";
-            if (o.ContainsKey("peer_port")) c.PeerPort = Convert.ToInt32(o["peer_port"]);
-            if (o.ContainsKey("peer_key")) c.PeerKey = Unhex(Convert.ToString(o["peer_key"]));
+            List<Peer> peers = new List<Peer>();
+            if (o.ContainsKey("peers"))
+            {
+                IList list = o["peers"] as IList;
+                for (int i = 0; list != null && i < list.Count && peers.Count < MaxPeers; i++)
+                {
+                    Dictionary<string, object> po = list[i] as Dictionary<string, object>;
+                    if (po == null || !po.ContainsKey("hosts") || !po.ContainsKey("port") || !po.ContainsKey("key")) continue;
+                    List<string> hosts = new List<string>();
+                    IList hl = po["hosts"] as IList;
+                    if (hl != null) foreach (object h in hl) hosts.Add(Convert.ToString(h));
+                    Peer peer = new Peer(hosts, Convert.ToInt32(po["port"]), Unhex(Convert.ToString(po["key"])));
+                    if (peer.Valid) peers.Add(peer);
+                }
+            }
+            else if (o.ContainsKey("peer_hosts") && o.ContainsKey("peer_key"))
+            {
+                // 데스크탑을 하나만 저장하던 예전 설정
+                List<string> hosts = new List<string>();
+                IList hl = o["peer_hosts"] as IList;
+                if (hl != null) foreach (object h in hl) hosts.Add(Convert.ToString(h));
+                Peer peer = new Peer(hosts, o.ContainsKey("peer_port") ? Convert.ToInt32(o["peer_port"]) : 24900, Unhex(Convert.ToString(o["peer_key"])));
+                if (peer.Valid) peers.Add(peer);
+            }
+            c.Peers = peers;
+            if (o.ContainsKey("peer_selected"))
+            {
+                int sel = Convert.ToInt32(o["peer_selected"]);
+                if (sel >= 0 && sel < peers.Count) c.PeerSelected = sel;
+            }
             if (o.ContainsKey("link_pointer")) c.LinkPointer = Convert.ToBoolean(o["link_pointer"]);
             if (o.ContainsKey("show_badge")) c.ShowBadge = Convert.ToBoolean(o["show_badge"]);
             if (o.ContainsKey("kb_follow")) c.KbFollow = Convert.ToBoolean(o["kb_follow"]);
@@ -254,11 +328,6 @@ namespace KeyHop
                     if (v == "ctrl" || v == "alt" || v == "win") c.LaptopModifiers[i] = v;
                 }
             }
-            if (o.ContainsKey("peer_hosts"))
-            {
-                IList hosts = o["peer_hosts"] as IList;
-                if (hosts != null) foreach (object h in hosts) c.PeerHosts.Add(Convert.ToString(h));
-            }
             if (o.ContainsKey("laptop_hotkeys"))
             {
                 IList list = o["laptop_hotkeys"] as IList;
@@ -276,6 +345,15 @@ namespace KeyHop
                     foreach (KeyValuePair<string, object> kv in m)
                         c.Modifiers[kv.Key.ToLowerInvariant()] = Convert.ToString(kv.Value).ToLowerInvariant();
             }
+            if (o.ContainsKey("caps_migrated")) c.CapsMigrated = Convert.ToBoolean(o["caps_migrated"]);
+            if (!c.CapsMigrated)
+            {
+                // 예전에는 맥북의 한/A(Caps Lock) 키가 PC 에서 Caps Lock 이었다. 한 번만 한/영으로 바꿔 준다
+                // (트레이 메뉴의 '맥 단축키 변환'에서 되돌릴 수 있다).
+                if (c.Modifiers.ContainsKey("caps") && c.Modifiers["caps"] == "caps") c.Modifiers["caps"] = "hangul";
+                c.CapsMigrated = true;
+                try { c.Save(); } catch { }
+            }
             return c;
         }
 
@@ -288,11 +366,16 @@ namespace KeyHop
             sb.Append("  \"pc_mouse_hotkey_mods\": " + PmHotkeyMods + ",\r\n");
             sb.Append("  \"pc_mouse_hotkey_vk\": " + PmHotkeyVk + ",\r\n");
             sb.Append("  \"role\": \"" + Role + "\",\r\n");
-            sb.Append("  \"peer_hosts\": [");
-            for (int n = 0; n < PeerHosts.Count; n++) sb.Append((n > 0 ? ", " : "") + "\"" + PeerHosts[n] + "\"");
+            List<Peer> peers = Peers;
+            sb.Append("  \"peers\": [");
+            for (int n = 0; n < peers.Count; n++)
+                sb.Append((n > 0 ? ", " : "") + "{\"hosts\": [" + Quoted(peers[n].Hosts) + "], \"port\": " + peers[n].Port + ", \"key\": \"" + Hex(peers[n].Key) + "\"}");
             sb.Append("],\r\n");
-            sb.Append("  \"peer_port\": " + PeerPort + ",\r\n");
-            sb.Append("  \"peer_key\": \"" + Hex(PeerKey) + "\",\r\n");
+            sb.Append("  \"peer_selected\": " + PeerSelected + ",\r\n");
+            // 예전 버전으로 되돌려도 첫 번째 데스크탑과는 계속 연결되도록 예전 자리에도 적어 둔다
+            sb.Append("  \"peer_hosts\": [" + (peers.Count > 0 ? Quoted(peers[0].Hosts) : "") + "],\r\n");
+            sb.Append("  \"peer_port\": " + (peers.Count > 0 ? peers[0].Port : 24900) + ",\r\n");
+            sb.Append("  \"peer_key\": \"" + (peers.Count > 0 ? Hex(peers[0].Key) : "") + "\",\r\n");
             sb.Append("  \"link_pointer\": " + (LinkPointer ? "true" : "false") + ",\r\n");
             sb.Append("  \"show_badge\": " + (ShowBadge ? "true" : "false") + ",\r\n");
             sb.Append("  \"kb_follow\": " + (KbFollow ? "true" : "false") + ",\r\n");
@@ -300,6 +383,7 @@ namespace KeyHop
             sb.Append("  \"edge_monitor\": " + EdgeMonitor + ",\r\n");
             sb.Append("  \"edge_side\": " + EdgeSide + ",\r\n");
             sb.Append("  \"pm_keyboard\": " + (PmKeyboard ? "true" : "false") + ",\r\n");
+            sb.Append("  \"caps_migrated\": " + (CapsMigrated ? "true" : "false") + ",\r\n");
             sb.Append("  \"clipboard\": " + (Clipboard ? "true" : "false") + ",\r\n");
             sb.Append("  \"lock_together\": " + (LockTogether ? "true" : "false") + ",\r\n");
             sb.Append("  \"keep_awake\": " + (KeepAwake ? "true" : "false") + ",\r\n");
@@ -350,13 +434,22 @@ namespace KeyHop
             return "KBS1-" + b64.Replace('+', '-').Replace('/', '_').TrimEnd('=');
         }
 
-        // 데스크탑에서 복사한 연결 코드를 적용한다 (노트북 역할)
-        public bool ApplyPairingCode(string raw)
+        static string Quoted(List<string> items)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < items.Count; i++) sb.Append((i > 0 ? ", " : "") + "\"" + items[i] + "\"");
+            return sb.ToString();
+        }
+
+        // 데스크탑에서 복사한 연결 코드를 적용한다 (노트북 역할).
+        // 이미 저장된 데스크탑의 코드면 주소만 고치고, 새 데스크탑이면 추가한다 (3대까지).
+        // 돌려주는 값: 0 연결 코드가 아님, 1 추가함, 2 주소를 고침, 3 자리가 없음
+        public int ApplyPairingCode(string raw)
         {
             try
             {
                 string code = (raw ?? "").Trim();
-                if (!code.StartsWith("KBS1-")) return false;
+                if (!code.StartsWith("KBS1-")) return 0;
                 string b64 = code.Substring(5).Replace('-', '+').Replace('_', '/');
                 while (b64.Length % 4 != 0) b64 += "=";
                 string json = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
@@ -364,16 +457,20 @@ namespace KeyHop
                 IList hosts = o["h"] as IList;
                 byte[] key = Unhex(Convert.ToString(o["k"]));
                 int port = Convert.ToInt32(o["p"]);
-                if (hosts == null || hosts.Count == 0 || key.Length != 32 || port <= 0 || port > 65535) return false;
+                if (hosts == null || hosts.Count == 0 || key.Length != 32 || port <= 0 || port > 65535) return 0;
                 List<string> list = new List<string>();
                 foreach (object h in hosts) list.Add(Convert.ToString(h));
-                PeerHosts = list;
-                PeerPort = port;
-                PeerKey = key;
+                Peer peer = new Peer(list, port, key);
+                if (!peer.Valid) return 0;
+                List<Peer> peers = new List<Peer>(Peers);
+                int found = peers.FindIndex(delegate(Peer p) { return Hex(p.Key) == Hex(key); });
+                if (found < 0 && peers.Count >= MaxPeers) return 3;
+                if (found >= 0) peers[found] = peer; else peers.Add(peer);
+                Peers = peers;
                 Save();
-                return true;
+                return found >= 0 ? 2 : 1;
             }
-            catch { return false; }
+            catch { return 0; }
         }
 
         public static string Hex(byte[] b)
@@ -399,7 +496,7 @@ namespace KeyHop
         public const int Vk = 0x1000;
 
         static readonly Dictionary<int, int> Keys = new Dictionary<int, int>();
-        static readonly Dictionary<int, int> Mods = new Dictionary<int, int>();
+        static volatile Dictionary<int, int> Mods = new Dictionary<int, int>();   // 설정이 바뀌면 통째로 바꿔 끼운다
 
         static readonly Dictionary<string, int> MacModifier = new Dictionary<string, int>
         {
@@ -444,14 +541,15 @@ namespace KeyHop
 
         public static void Configure(Dictionary<string, string> modifiers)
         {
-            Mods.Clear();
+            Dictionary<int, int> map = new Dictionary<int, int>();
             foreach (KeyValuePair<string, string> kv in modifiers)
             {
                 int mac, target;
                 if (!MacModifier.TryGetValue(kv.Key, out mac)) { Log.Write("알 수 없는 수정 키: " + kv.Key); continue; }
                 if (!Target.TryGetValue(kv.Value, out target)) { Log.Write("알 수 없는 대상 키: " + kv.Value); continue; }
-                Mods[mac] = target;
+                map[mac] = target;
             }
+            Mods = map;
         }
 
         public static int Lookup(int macCode)
@@ -489,7 +587,7 @@ namespace KeyHop
         public static readonly MacShortcut[] All =
         {
             new MacShortcut("shot_full", "⌘⇧3 → PrtSc (전체 화면 캡처)", Cmd | Shift, 0, 20, 0, false, 0x37 | E),
-            new MacShortcut("shot_area", "⌘⇧4 → Win+Shift+S (영역 캡처)", Cmd | Shift, 0, 21, 0, false, LWin, LShift, 0x1F),
+            new MacShortcut("shot_area", "⌘⇧4 / ⌘⇧5 → Win+Shift+S (영역 캡처)", Cmd | Shift, 0, 21, 0, false, LWin, LShift, 0x1F),
             new MacShortcut("app_switch", "⌘Tab → Alt+Tab (창 전환)", Cmd, Shift, 48, 1, false, LAlt),
             new MacShortcut("search", "⌘Space → Win (시작 메뉴·검색)", Cmd, 0, 49, 0, false, LWin),
             new MacShortcut("close", "⌘Q → Alt+F4 (프로그램 닫기)", Cmd, 0, 12, 0, false, LAlt, 0x3E),
@@ -499,8 +597,30 @@ namespace KeyHop
             new MacShortcut("doc", "⌘↑/↓ → Ctrl+Home/End (문서 처음·끝)", Cmd, Shift, 125, 0, false, LCtrl, 0x4F | E),
             new MacShortcut("word", "⌥←/→ → Ctrl+←/→ (단어 단위 이동)", Opt, Shift, 123, 0, true, LCtrl, 0x4B | E),
             new MacShortcut("word", "⌥←/→ → Ctrl+←/→ (단어 단위 이동)", Opt, Shift, 124, 0, true, LCtrl, 0x4D | E),
-            new MacShortcut("word_delete", "⌥Delete → Ctrl+Backspace (단어 지우기)", Opt, 0, 51, 0, true, LCtrl, 0x0E),
-            new MacShortcut("lock", "⌃⌘Q → 화면 잠금", Ctrl | Cmd, 0, 12, 2, false)
+            new MacShortcut("word_delete", "⌥Delete → Ctrl+Backspace/Delete (단어 지우기)", Opt, 0, 51, 0, true, LCtrl, 0x0E),
+            new MacShortcut("word_delete", "⌥Delete → Ctrl+Backspace/Delete (단어 지우기)", Opt, 0, 117, 0, true, LCtrl, 0x53 | E), // ⌥ + Fn+Delete: 뒤 단어
+            new MacShortcut("lock", "⌃⌘Q → 화면 잠금", Ctrl | Cmd, 0, 12, 2, false),
+            new MacShortcut("shot_area", "⌘⇧4 / ⌘⇧5 → Win+Shift+S (영역 캡처)", Cmd | Shift, 0, 23, 0, false, LWin, LShift, 0x1F), // ⌘⇧5 도 같은 화면
+            new MacShortcut("redo", "⌘⇧Z → Ctrl+Y (다시 실행)", Cmd | Shift, 0, 6, 0, true, LCtrl, 0x15),
+            new MacShortcut("minimize", "⌘M / ⌘H → Win+↓ (창 최소화)", Cmd, 0, 46, 0, false, LWin, 0x50 | E),
+            new MacShortcut("minimize", "⌘M / ⌘H → Win+↓ (창 최소화)", Cmd, 0, 4, 0, false, LWin, 0x50 | E),
+            new MacShortcut("history", "⌘[ / ⌘] → Alt+←/→ (뒤로·앞으로)", Cmd, 0, 33, 0, false, LAlt, 0x4B | E),
+            new MacShortcut("history", "⌘[ / ⌘] → Alt+←/→ (뒤로·앞으로)", Cmd, 0, 30, 0, false, LAlt, 0x4D | E),
+            new MacShortcut("tabs", "⌘⇧[ ] / ⌘⌥←→ → Ctrl+PageUp/Down (탭 이동)", Cmd | Shift, 0, 33, 0, true, LCtrl, 0x49 | E),
+            new MacShortcut("tabs", "⌘⇧[ ] / ⌘⌥←→ → Ctrl+PageUp/Down (탭 이동)", Cmd | Shift, 0, 30, 0, true, LCtrl, 0x51 | E),
+            new MacShortcut("tabs", "⌘⇧[ ] / ⌘⌥←→ → Ctrl+PageUp/Down (탭 이동)", Cmd | Opt, 0, 123, 0, true, LCtrl, 0x49 | E),
+            new MacShortcut("tabs", "⌘⇧[ ] / ⌘⌥←→ → Ctrl+PageUp/Down (탭 이동)", Cmd | Opt, 0, 124, 0, true, LCtrl, 0x51 | E),
+            new MacShortcut("trash", "⌘Delete → Delete (파일 삭제)", Cmd, 0, 51, 0, false, 0x53 | E),
+            new MacShortcut("cancel", "⌘. → Esc (취소)", Cmd, 0, 47, 0, false, 0x01),
+            new MacShortcut("mission", "⌃↑ → Win+Tab (작업 보기)", Ctrl, 0, 126, 0, false, LWin, 0x0F),
+            new MacShortcut("spaces", "⌃←/→ → Ctrl+Win+←/→ (가상 데스크톱 전환)", Ctrl, 0, 123, 0, false, LCtrl, LWin, 0x4B | E),
+            new MacShortcut("spaces", "⌃←/→ → Ctrl+Win+←/→ (가상 데스크톱 전환)", Ctrl, 0, 124, 0, false, LCtrl, LWin, 0x4D | E),
+            new MacShortcut("hangul", "⌃Space → 한/영 (입력 언어 전환)", Ctrl, 0, 49, 0, false, KeyMap.Vk | 0x15),
+            new MacShortcut("emoji", "⌃⌘Space → Win+. (이모지)", Ctrl | Cmd, 0, 49, 0, false, LWin, 0x34),
+            new MacShortcut("fullscreen", "⌃⌘F → F11 (전체 화면)", Ctrl | Cmd, 0, 3, 0, false, 0x57),
+            new MacShortcut("taskmgr", "⌘⌥Esc → Ctrl+Shift+Esc (작업 관리자)", Cmd | Opt, 0, 53, 0, false, LCtrl, LShift, 0x01),
+            new MacShortcut("devtools", "⌘⌥I / ⌘⌥J → Ctrl+Shift+I/J (개발자 도구)", Cmd | Opt, 0, 34, 0, false, LCtrl, LShift, 0x17),
+            new MacShortcut("devtools", "⌘⌥I / ⌘⌥J → Ctrl+Shift+I/J (개발자 도구)", Cmd | Opt, 0, 38, 0, false, LCtrl, LShift, 0x24)
         };
 
         // 끈 항목. 설정이 바뀌면 통째로 바꿔 끼운다 (수신 스레드가 읽는다)
@@ -644,10 +764,15 @@ namespace KeyHop
 
         static void Chord(MacShortcut sc)
         {
-            List<int> lifted = Lift(sc, false);
+            // 글자를 다루는 단축키(줄·단어 이동)는 맥북에서 수정 키를 아직 누르고 있으므로 끝난 뒤 다시 눌러 둔다
+            // (⌘⇧← 로 선택한 뒤 ⌘ 을 누른 채 C 를 누르는 경우).
+            // 캡처·검색·닫기처럼 다른 화면을 띄우는 단축키는 다시 누르지 않는다: 새로 뜬 화면에 Ctrl·Shift 가
+            // 눌린 채로 전달되면 그 화면의 Esc 같은 키가 다르게 동작할 수 있다.
+            bool restore = sc.Repeat || sc.Optional != 0;
+            List<int> lifted = Lift(sc, !restore);
             foreach (int c in sc.Out) Send(c, true);
             for (int i = sc.Out.Length - 1; i >= 0; i--) Send(sc.Out[i], false);
-            // 맥북에서는 아직 누르고 있으므로 다시 눌러 둔다 (⌘⇧← 로 선택한 뒤 ⌘ 을 누른 채 C 를 누르는 경우)
+            if (!restore) return;
             bool mask = false;
             foreach (int c in lifted) { Send(c, true); mask |= IsAltOrWin(c); }
             if (mask) Mask();
@@ -2141,6 +2266,7 @@ namespace KeyHop
 
         public bool Connected { get { return current != null; } }
         public string Peer { get { Session s = current; return s == null ? null : s.Peer; } }
+        public volatile string PeerName;   // 연결된 데스크탑의 이름
 
         // 보낼 메시지를 줄에 세운다 (키보드 훅 안에서도 멈추지 않도록 실제 전송은 다른 스레드가 한다)
         public bool Post(byte type, byte[] data)
@@ -2194,16 +2320,17 @@ namespace KeyHop
             int index = 0;
             while (true)
             {
-                if (!cfg.Paired) { Thread.Sleep(1000); continue; }
-                List<string> hosts = cfg.PeerHosts;
-                string host = hosts[index++ % hosts.Count];
-                try { Run(host); }
+                List<KeyValuePair<Peer, string>> targets = cfg.Targets();
+                if (targets.Count == 0) { Thread.Sleep(1000); continue; }
+                KeyValuePair<Peer, string> target = targets[index++ % targets.Count];
+                string host = target.Value;
+                try { Run(target.Key, host); }
                 catch (Exception e) { Log.Write("데스크탑 연결 실패: " + host + " (" + e.Message + ")"); }
                 Thread.Sleep(1000);
             }
         }
 
-        void Run(string host)
+        void Run(Peer peer, string host)
         {
             TcpClient c = new TcpClient();
             socket = c;
@@ -2211,7 +2338,7 @@ namespace KeyHop
             System.Threading.Timer ping = null;
             try
             {
-                IAsyncResult ar = c.BeginConnect(host, cfg.PeerPort, null, null);
+                IAsyncResult ar = c.BeginConnect(host, peer.Port, null, null);
                 if (!ar.AsyncWaitHandle.WaitOne(3000)) throw new Exception("응답 없음");
                 c.EndConnect(ar);
                 c.NoDelay = true;
@@ -2230,7 +2357,7 @@ namespace KeyHop
                 Buffer.BlockCopy(cn, 0, nonces, 0, 16);
                 Buffer.BlockCopy(sn, 0, nonces, 16, 16);
 
-                Session sess = new Session(host, s, cfg.PeerKey, nonces, true);
+                Session sess = new Session(host, s, peer.Key, nonces, true);
                 sess.Send(Msg.Ping, new byte[0]);
                 ping = new System.Threading.Timer(delegate(object st) { sess.Send(Msg.Ping, new byte[0]); }, null, 1000, 1000);
 
@@ -2241,8 +2368,9 @@ namespace KeyHop
                     {
                         // 데스크탑이 같은 키로 서명한 신호를 보냈다 = 서로 확인됨
                         authed = true;
+                        PeerName = peer.Name;
                         current = sess;
-                        Log.Write("데스크탑 연결됨: " + host);
+                        Log.Write("데스크탑 연결됨: " + peer.Name + " (" + host + ")");
                         Notify();
                     }
                     if (m[0] != Msg.Ping)
@@ -2760,31 +2888,36 @@ namespace KeyHop
             else
             {
                 GroupBox conn = new GroupBox();
-                conn.Text = "데스크탑 연결";
-                conn.SetBounds(16, y, 428, 104);
-                peer.SetBounds(12, 22, 404, 20);
+                conn.Text = "데스크탑 연결 (최대 " + Config.MaxPeers + "대)";
+                conn.SetBounds(16, y, 428, 158);
+                peer.SetBounds(12, 22, 404, 58);   // 저장된 데스크탑을 한 줄에 하나씩
                 Button paste = new Button();
                 paste.Text = "클립보드에서 연결 코드 붙여넣기";
-                paste.SetBounds(12, 46, 220, 26);
+                paste.SetBounds(12, 84, 220, 26);
                 paste.Click += delegate
                 {
                     string text = "";
                     try { text = Clipboard.GetText(); } catch { }
-                    if (app.Config.ApplyPairingCode(text)) { pasteResult.Text = "적용했습니다"; app.Reconnect(); }
-                    else pasteResult.Text = "연결 코드가 아닙니다";
+                    switch (app.Config.ApplyPairingCode(text))
+                    {
+                        case 1: pasteResult.Text = "데스크탑을 추가했습니다"; app.Reconnect(); break;
+                        case 2: pasteResult.Text = "저장된 주소를 고쳤습니다"; app.Reconnect(); break;
+                        case 3: pasteResult.Text = "자리가 없습니다 (하나를 지우세요)"; break;
+                        default: pasteResult.Text = "연결 코드가 아닙니다"; break;
+                    }
                     RefreshAll();
                 };
-                pasteResult.SetBounds(242, 51, 174, 20);
+                pasteResult.SetBounds(242, 89, 174, 20);
                 Label connHelp = new Label();
-                connHelp.Text = "데스크탑의 KeyHop 설정에서 '연결 코드 복사'로 복사한 코드를 가져오세요.";
+                connHelp.Text = "데스크탑의 KeyHop 설정에서 '연결 코드 복사'로 복사한 코드를 가져오세요.\r\n고르거나 지우려면 트레이 메뉴의 '연결할 데스크탑'을 쓰세요.";
                 connHelp.ForeColor = SystemColors.GrayText;
-                connHelp.SetBounds(12, 78, 404, 20);
+                connHelp.SetBounds(12, 116, 404, 36);
                 conn.Controls.Add(peer);
                 conn.Controls.Add(paste);
                 conn.Controls.Add(pasteResult);
                 conn.Controls.Add(connHelp);
                 Controls.Add(conn);
-                y += 112;
+                y += 166;
 
                 GroupBox keys = new GroupBox();
                 keys.Text = "전환 단축키";
@@ -2873,7 +3006,7 @@ namespace KeyHop
                 hotkey.Text = TrayApp.HotkeyText(c.PmHotkeyMods, c.PmHotkeyVk);
                 return;
             }
-            peer.Text = c.Paired ? "데스크탑 주소: " + string.Join(", ", c.PeerHosts.ToArray()) : "아직 데스크탑과 연결하지 않았습니다.";
+            peer.Text = c.Paired ? app.PeerList() : "아직 데스크탑과 연결하지 않았습니다.";
             link.Checked = c.LinkPointer;
             for (int i = 0; i < 3; i++)
             {
@@ -3012,6 +3145,11 @@ namespace KeyHop
             items.Add(extras);
             if (cfg.IsLaptop)
             {
+                // 저장된 데스크탑 고르기·지우기. 목록이 바뀔 수 있어서 펼칠 때마다 다시 만든다
+                MenuItem peerMenu = new MenuItem("연결할 데스크탑");
+                peerMenu.MenuItems.Add(new MenuItem("-"));   // 하위 항목이 있어야 펼칠 수 있다
+                peerMenu.Popup += delegate { BuildPeerMenu(peerMenu); };
+                items.Add(peerMenu);
                 // 데스크탑 키보드의 Ctrl·Alt·Win 을 이 노트북에서 어떤 키로 받을지
                 MenuItem modMenu = new MenuItem("데스크탑 키보드의 수정 키");
                 string[] modNames = { "Ctrl", "Alt", "Win" }, modIds = { "ctrl", "alt", "win" };
@@ -3042,6 +3180,14 @@ namespace KeyHop
             {
                 // 맥북 키보드로 누른 맥 단축키를 Windows 의 키로 바꾸는 항목들
                 MenuItem scMenu = new MenuItem("맥 단축키 변환");
+                scMenu.MenuItems.Add(Toggle("한/A (Caps Lock) 키 → 한/영",
+                    delegate { return cfg.Modifiers.ContainsKey("caps") && cfg.Modifiers["caps"] == "hangul"; },
+                    delegate(bool v)
+                    {
+                        cfg.Modifiers["caps"] = v ? "hangul" : "caps";
+                        KeyMap.Configure(cfg.Modifiers);
+                    }));
+                scMenu.MenuItems.Add(new MenuItem("-"));
                 List<string> seen = new List<string>();
                 foreach (MacShortcut sc in MacShortcuts.All)
                 {
@@ -3190,6 +3336,59 @@ namespace KeyHop
         }
 
         bool PeerConnected { get { return server != null ? server.Connected : client.Connected; } }
+
+        // 설정 창에 보여 줄 저장된 데스크탑 목록 (한 줄에 하나)
+        public string PeerList()
+        {
+            StringBuilder sb = new StringBuilder();
+            string live = client != null && client.Connected ? client.PeerName : null;
+            foreach (Peer p in Config.Peers)
+                sb.Append((p.Name == live ? "● " : "○ ") + p.Name + "  (" + string.Join(", ", p.Hosts.ToArray()) + ")\r\n");
+            return sb.ToString();
+        }
+
+        void BuildPeerMenu(MenuItem menu)
+        {
+            menu.MenuItems.Clear();
+            List<Peer> peers = Config.Peers;
+            MenuItem auto = new MenuItem("자동 (저장된 데스크탑을 차례로 찾기)");
+            auto.RadioCheck = true;
+            auto.Checked = Config.PeerSelected < 0;
+            auto.Click += delegate { SelectPeer(-1); };
+            menu.MenuItems.Add(auto);
+            string live = client != null && client.Connected ? client.PeerName : null;
+            for (int i = 0; i < peers.Count; i++)
+            {
+                int index = i;
+                MenuItem item = new MenuItem(peers[i].Name + (peers[i].Name == live ? " — 연결됨" : ""));
+                item.RadioCheck = true;
+                item.Checked = Config.PeerSelected == i;
+                item.Click += delegate { SelectPeer(index); };
+                menu.MenuItems.Add(item);
+            }
+            if (peers.Count == 0) return;
+            menu.MenuItems.Add(new MenuItem("-"));
+            for (int i = 0; i < peers.Count; i++)
+            {
+                int index = i;
+                MenuItem remove = new MenuItem("지우기: " + peers[i].Name);
+                remove.Click += delegate
+                {
+                    try { Config.RemovePeer(index); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+                    Reconnect();
+                    Refresh();
+                };
+                menu.MenuItems.Add(remove);
+            }
+        }
+
+        void SelectPeer(int index)
+        {
+            Config.PeerSelected = index;
+            SaveConfig();
+            Reconnect();
+            Refresh();
+        }
 
         void SetupTransfers()
         {
@@ -3601,7 +3800,7 @@ namespace KeyHop
                     if (on[0]) parts.Add("키보드 → 데스크탑");
                     if (on[1]) parts.Add("트랙패드 → 데스크탑");
                     if (on[2]) parts.Add("데스크탑 마우스 → 노트북");
-                    text = parts.Count == 0 ? "데스크탑 연결됨" : string.Join(", ", parts.ToArray());
+                    text = parts.Count == 0 ? "데스크탑 연결됨 (" + client.PeerName + ")" : string.Join(", ", parts.ToArray());
                     color = on[2] ? orange : (on[0] || on[1]) ? green : blue;
                 }
                 string[] names = { "키보드 → 데스크탑", "트랙패드 → 데스크탑", "데스크탑 마우스 → 노트북" };

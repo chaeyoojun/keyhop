@@ -9,6 +9,7 @@ import CryptoKit
 import CommonCrypto
 import ServiceManagement
 import IOKit.pwr_mgt
+import Carbon.HIToolbox
 
 // MARK: - 진단 로그 (~/Library/Logs/KeyHop.log). 글자 키는 기록하지 않는다.
 
@@ -112,9 +113,9 @@ let pcModifierChoices: [(id: String, title: String, left: CGKeyCode, right: CGKe
 ]
 // 미리 정해 둔 조합. keys 는 PC 의 [Ctrl, Alt, Win] 이 될 맥 수정 키
 let pcModifierPresets: [(title: String, keys: [String])] = [
-    ("Windows 단축키에 맞춰 변환 (Ctrl→⌘, Alt→⌥, Win→⌃)", ["cmd", "opt", "ctrl"]),
-    ("맥북 키보드와 같은 자리 그대로 (Ctrl→⌃, Win→⌥, Alt→⌘)", ["ctrl", "cmd", "opt"]),
-    ("이름 그대로 (Ctrl→⌃, Alt→⌥, Win→⌘)", ["ctrl", "opt", "cmd"]),
+    ("PC 에서 쓰던 단축키 그대로 — Ctrl+C 로 복사 (Ctrl 이 ⌘)", ["cmd", "opt", "ctrl"]),
+    ("키 위치를 맥북과 똑같이 — 스페이스 옆 Alt 로 복사 (Alt 가 ⌘)", ["ctrl", "cmd", "opt"]),
+    ("키에 적힌 이름대로 — Win+C 로 복사 (Win 이 ⌘)", ["ctrl", "opt", "cmd"]),
 ]
 
 // 메뉴의 '추가 기능'에서 켜고 끄는 것들
@@ -203,10 +204,36 @@ func hexFromData(_ d: [UInt8]) -> String {
     return d.map { String(format: "%02x", $0) }.joined()
 }
 
+/// 연결 코드로 저장해 둔 PC 하나
+struct SavedPC {
+    var name: String        // 연결 코드의 첫 주소에서 딴 이름 (예: MYPC)
+    var hosts: [String]
+    var port: Int
+    var key: [UInt8]
+
+    init?(hosts: [String], port: Int, key: [UInt8]) {
+        guard let first = hosts.first, !first.isEmpty, port > 0, port < 65536, key.count == 32 else { return nil }
+        self.hosts = hosts
+        self.port = port
+        self.key = key
+        name = first.hasSuffix(".local") ? String(first.dropLast(6)) : first
+    }
+
+    init?(_ any: Any) {
+        guard let o = any as? [String: Any], let h = o["hosts"] as? [String], let p = o["port"] as? Int,
+              let k = o["key"] as? String, let bytes = dataFromHex(k) else { return nil }
+        self.init(hosts: h, port: p, key: bytes)
+    }
+
+    func toDict() -> [String: Any] { return ["hosts": hosts, "port": port, "key": hexFromData(key)] }
+}
+
+enum PairResult { case added, updated, invalid, full }
+
 final class Settings {
-    var hosts: [String] = []
-    var port: Int = 24900
-    var key: [UInt8] = []
+    static let maxPCs = 3
+    var pcs: [SavedPC] = []     // 저장해 둔 PC (최대 3대)
+    var selectedPC = -1         // 이 순번의 PC 에만 붙는다. -1 이면 저장된 PC 를 차례로 찾는다
     var hotkeys: [Hotkey] = [
         Hotkey(kind: "double", keyCode: 54, mods: 0),                                // 오른쪽 ⌘ 두 번
         Hotkey(kind: "combo", keyCode: 46, mods: flagCtrl | flagOpt | flagCmd),      // ⌃⌥⌘M
@@ -221,7 +248,13 @@ final class Settings {
 
     func isOn(_ o: Option) -> Bool { return options[o.rawValue] ?? o.defaultValue }
 
-    var isPaired: Bool { return !hosts.isEmpty && key.count == 32 }
+    var isPaired: Bool { return !pcs.isEmpty }
+
+    /// 접속을 시도할 곳들. PC 를 골라 두었으면 그 PC 만, 아니면 저장된 PC 를 모두 차례로.
+    var targets: [Link.Target] {
+        let chosen = selectedPC >= 0 && selectedPC < pcs.count ? [pcs[selectedPC]] : pcs
+        return chosen.flatMap { pc in pc.hosts.map { Link.Target(name: pc.name, host: $0, port: pc.port, key: pc.key) } }
+    }
 
     private var fileURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -241,9 +274,13 @@ final class Settings {
         guard let data = try? Data(contentsOf: fileURL),
               let parsed = try? JSONSerialization.jsonObject(with: data),
               let o = parsed as? [String: Any] else { return }
-        if let h = o["hosts"] as? [String] { hosts = h }
-        if let p = o["port"] as? Int, p > 0, p < 65536 { port = p }
-        if let k = o["key"] as? String, let bytes = dataFromHex(k) { key = bytes }
+        if let list = o["pcs"] as? [Any] {
+            pcs = Array(list.compactMap { SavedPC($0) }.prefix(Settings.maxPCs))
+        } else if let h = o["hosts"] as? [String], let k = o["key"] as? String, let bytes = dataFromHex(k),
+                  let pc = SavedPC(hosts: h, port: o["port"] as? Int ?? 24900, key: bytes) {
+            pcs = [pc]   // PC 를 하나만 저장하던 예전 설정
+        }
+        if let i = o["selectedPC"] as? Int, i >= 0, i < pcs.count { selectedPC = i }
         if let list = o["hotkeys"] as? [Any] {
             for (i, item) in list.enumerated() where i < hotkeys.count {
                 if let h = Hotkey.from(item) { hotkeys[i] = h }
@@ -259,10 +296,9 @@ final class Settings {
     }
 
     func save() {
-        let o: [String: Any] = [
-            "hosts": hosts,
-            "port": port,
-            "key": hexFromData(key),
+        var o: [String: Any] = [
+            "pcs": pcs.map { $0.toDict() },
+            "selectedPC": selectedPC,
             "hotkeys": hotkeys.map { $0.toDict() },
             "linkPointer": linkPointer,
             "showBadge": showBadge,
@@ -271,6 +307,12 @@ final class Settings {
             "pcModifiers": pcModifiers,
             "options": options,
         ]
+        // 예전 버전으로 되돌려도 첫 번째 PC 와는 계속 연결되도록 예전 자리에도 적어 둔다
+        if let first = pcs.first {
+            o["hosts"] = first.hosts
+            o["port"] = first.port
+            o["key"] = hexFromData(first.key)
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
         let url = fileURL
         try? data.write(to: url, options: .atomic)
@@ -278,9 +320,10 @@ final class Settings {
     }
 
     /// PC 트레이 설정 창에서 복사한 연결 코드를 적용한다.
-    func applyPairingCode(_ raw: String) -> Bool {
+    /// 이미 저장된 PC 의 코드면 주소만 고치고, 새 PC 면 추가한다 (3대까지).
+    func applyPairingCode(_ raw: String) -> PairResult {
         let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard code.hasPrefix("KBS1-") else { return false }
+        guard code.hasPrefix("KBS1-") else { return .invalid }
         var b64 = String(code.dropFirst(5))
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -291,12 +334,23 @@ final class Settings {
               let h = o["h"] as? [String], !h.isEmpty,
               let p = o["p"] as? Int, p > 0, p < 65536,
               let k = o["k"] as? String,
-              let bytes = dataFromHex(k), bytes.count == 32 else { return false }
-        hosts = h
-        port = p
-        key = bytes
+              let bytes = dataFromHex(k), let pc = SavedPC(hosts: h, port: p, key: bytes) else { return .invalid }
+        if let i = pcs.firstIndex(where: { $0.key == pc.key }) {
+            pcs[i] = pc
+            save()
+            return .updated
+        }
+        guard pcs.count < Settings.maxPCs else { return .full }
+        pcs.append(pc)
         save()
-        return true
+        return .added
+    }
+
+    func removePC(at i: Int) {
+        guard i >= 0, i < pcs.count else { return }
+        pcs.remove(at: i)
+        if selectedPC == i { selectedPC = -1 } else if selectedPC > i { selectedPC -= 1 }
+        save()
     }
 }
 
@@ -339,10 +393,18 @@ func s16(_ d: [UInt8], _ offset: Int) -> Int {
 // 프레임: 길이(2) + IV(16) + AES-256-CBC(순번(8)+종류(1)+데이터) + HMAC-SHA256(32)
 
 final class Link {
+    /// 접속을 시도할 곳 하나 (저장된 PC 의 주소 하나)
+    struct Target {
+        let name: String
+        let host: String
+        let port: Int
+        let key: [UInt8]
+    }
+
     private let queue = DispatchQueue(label: "keyhop.net")
-    private var hosts: [String] = []
-    private var port: UInt16 = 0
-    private var key: [UInt8] = []
+    private var targets: [Target] = []
+    private var key: [UInt8] = []      // 지금 시도 중인 PC 의 키
+    private var name = ""              // 지금 시도 중인 PC 의 이름
     private var conn: NWConnection?
     private var connStarted = Date()
     private var hostIndex = 0
@@ -357,16 +419,14 @@ final class Link {
     private var lastRx = Date()
     private var timer: DispatchSourceTimer?
 
-    /// 연결 상태가 바뀌면 메인 스레드에서 호출된다.
-    var onState: ((Bool) -> Void)?
+    /// 연결 상태가 바뀌면 메인 스레드에서 호출된다 (연결 여부, PC 이름).
+    var onState: ((Bool, String) -> Void)?
     /// PC 가 보낸 메시지 (종류, 데이터). 메인 스레드에서 호출된다.
     var onMessage: ((UInt8, [UInt8]) -> Void)?
 
-    func configure(hosts: [String], port: Int, key: [UInt8]) {
+    func configure(targets: [Target]) {
         queue.async {
-            self.hosts = hosts
-            self.port = UInt16(truncatingIfNeeded: port)
-            self.key = key
+            self.targets = targets
             self.hostIndex = 0
             self.drop()
         }
@@ -421,9 +481,13 @@ final class Link {
     }
 
     private func connect() {
-        guard !hosts.isEmpty, key.count == 32, let p = NWEndpoint.Port(rawValue: port) else { return }
-        let host = hosts[hostIndex % hosts.count]
+        guard !targets.isEmpty else { return }
+        let target = targets[hostIndex % targets.count]
         hostIndex += 1
+        guard target.key.count == 32, let p = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: target.port)) else { return }
+        key = target.key
+        name = target.name
+        let host = target.host
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 3
@@ -464,7 +528,8 @@ final class Link {
             self.lastRx = Date()
             self.sendFrame(type: Msg.ping, data: [])
             self.readLoop(c)
-            DispatchQueue.main.async { self.onState?(true) }
+            let pc = self.name
+            DispatchQueue.main.async { self.onState?(true, pc) }
         }
     }
 
@@ -520,7 +585,8 @@ final class Link {
             conn = nil
             c.cancel()
         }
-        if wasReady { DispatchQueue.main.async { self.onState?(false) } }
+        let pc = name
+        if wasReady { DispatchQueue.main.async { self.onState?(false, pc) } }
     }
 
     /// then: 이 프레임이 나갔는지(연결 스레드에서 호출)
@@ -1327,7 +1393,8 @@ final class Updater {
 final class SettingsWindow: NSObject {
     private let window: NSWindow
     private let statusLabel = NSTextField(labelWithString: "")
-    private let pcLabel = NSTextField(labelWithString: "")
+    private var pcLabels: [NSTextField] = []    // 저장된 PC (최대 3대)
+    private var pcRemoveButtons: [NSButton] = []
     private let pairResult = NSTextField(labelWithString: "")
     private var hotkeyLabels: [NSTextField] = []
     private var changeButtons: [NSButton] = []
@@ -1338,10 +1405,10 @@ final class SettingsWindow: NSObject {
     private let presetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private var modifierPopups: [NSPopUpButton] = []   // PC 의 Ctrl, Alt, Win 순서
     private let width: CGFloat = 500
-    private let height: CGFloat = 610
+    private let height: CGFloat = 658
 
     override init() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 610),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 658),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
         window.title = "KeyHop 설정"
@@ -1373,17 +1440,29 @@ final class SettingsWindow: NSObject {
         statusLabel.font = NSFont.boldSystemFont(ofSize: 13)
         place(statusLabel, x: 20, top: 18, w: width - 40, h: 18)
 
-        header("PC 연결", top: 52)
-        place(pcLabel, x: 20, top: 76, w: width - 40, h: 18)
+        header("PC 연결 (최대 \(Settings.maxPCs)대)", top: 52)
+        for i in 0..<Settings.maxPCs {
+            let top = 76 + CGFloat(i) * 22
+            let label = NSTextField(labelWithString: "")
+            label.lineBreakMode = .byTruncatingTail
+            place(label, x: 20, top: top, w: width - 120, h: 18)
+            pcLabels.append(label)
+            let remove = NSButton(title: "지우기", target: self, action: #selector(removePC(_:)))
+            remove.tag = i
+            remove.controlSize = .small
+            remove.bezelStyle = .rounded
+            place(remove, x: width - 92, top: top - 2, w: 72, h: 22)
+            pcRemoveButtons.append(remove)
+        }
         let paste = NSButton(title: "클립보드에서 연결 코드 붙여넣기", target: self, action: #selector(pasteCode))
-        place(paste, x: 16, top: 100, w: 250, h: 30)
-        place(pairResult, x: 274, top: 106, w: width - 294, h: 18)
+        place(paste, x: 16, top: 148, w: 250, h: 30)
+        place(pairResult, x: 274, top: 154, w: width - 294, h: 18)
         note("PC 트레이 아이콘 → 설정 → '연결 코드 복사'로 복사한 코드를 이 맥북으로 가져와 복사한 뒤 누르세요.",
-             top: 134, h: 30)
+             top: 182, h: 30)
 
-        header("전환 단축키", top: 176)
+        header("전환 단축키", top: 224)
         for action in Action.allCases {
-            let top = 202 + CGFloat(action.rawValue) * 32
+            let top = 250 + CGFloat(action.rawValue) * 32
             let name = NSTextField(labelWithString: action.title)
             place(name, x: 20, top: top + 5, w: 150, h: 18)
             let hk = NSTextField(labelWithString: "")
@@ -1398,45 +1477,45 @@ final class SettingsWindow: NSObject {
             place(clear, x: 404, top: top, w: 76, h: 28)
         }
         note("'변경'을 누른 뒤 원하는 조합(예: ⌃⌥⌘M)을 누르거나, 수정 키 하나를 빠르게 두 번 누르세요. Esc 로 취소합니다.",
-             top: 302, h: 30)
+             top: 350, h: 30)
 
-        header("PC 키보드 → 맥북 수정 키", top: 344)
+        header("PC 키보드로 맥북을 쓸 때의 Ctrl · Alt · Win", top: 392)
         for p in pcModifierPresets { presetPopup.addItem(withTitle: p.title) }
         presetPopup.addItem(withTitle: "직접 지정")
         presetPopup.target = self
         presetPopup.action = #selector(changePreset)
-        place(presetPopup, x: 17, top: 368, w: width - 34, h: 26)
+        place(presetPopup, x: 17, top: 416, w: width - 34, h: 26)
         for (i, name) in ["Ctrl", "Alt", "Win"].enumerated() {
             let x = 20 + CGFloat(i) * 156
             let label = NSTextField(labelWithString: name + " →")
-            place(label, x: x, top: 407, w: 44, h: 18)
+            place(label, x: x, top: 455, w: 44, h: 18)
             let popup = NSPopUpButton(frame: .zero, pullsDown: false)
             for c in pcModifierChoices { popup.addItem(withTitle: c.title) }
             popup.tag = i
             popup.target = self
             popup.action = #selector(changeModifier(_:))
-            place(popup, x: x + 42, top: 402, w: 108, h: 26)
+            place(popup, x: x + 42, top: 450, w: 108, h: 26)
             modifierPopups.append(popup)
         }
-        note("PC 마우스가 맥북에 와 있는 동안 PC 키보드의 Ctrl·Alt·Win 이 맥북에서 어떤 키가 될지 정합니다. 왼쪽·오른쪽 키에 똑같이 적용됩니다.",
-             top: 436, h: 30)
+        note("PC 의 마우스와 키보드로 맥북을 조작할 때만 해당됩니다. 맥북의 ⌘(복사·붙여넣기 등에 쓰는 키)을 PC 키보드의 어느 키로 누를지 고르는 설정입니다.",
+             top: 484, h: 30)
 
         linkCheck.target = self
         linkCheck.action = #selector(toggleLink)
-        place(linkCheck, x: 18, top: 484, w: width - 40, h: 20)
+        place(linkCheck, x: 18, top: 532, w: width - 40, h: 20)
 
         let speedLabel = NSTextField(labelWithString: "트랙패드 → PC 속도")
-        place(speedLabel, x: 20, top: 517, w: 140, h: 18)
+        place(speedLabel, x: 20, top: 565, w: 140, h: 18)
         for s in speeds { speedPopup.addItem(withTitle: s == 1.0 ? "1× (기본)" : "\(s)×") }
         speedPopup.target = self
         speedPopup.action = #selector(changeSpeed)
-        place(speedPopup, x: 164, top: 512, w: 120, h: 26)
+        place(speedPopup, x: 164, top: 560, w: 120, h: 26)
 
         loginCheck.target = self
         loginCheck.action = #selector(toggleLogin)
-        place(loginCheck, x: 18, top: 548, w: width - 40, h: 20)
+        place(loginCheck, x: 18, top: 596, w: width - 40, h: 20)
 
-        note("트랙패드를 PC 로 보내는 동안에는 맥북 화면을 클릭할 수 없습니다. 단축키로 되돌리세요.", top: 576, h: 18)
+        note("트랙패드를 PC 로 보내는 동안에는 맥북 화면을 클릭할 수 없습니다. 단축키로 되돌리세요.", top: 624, h: 18)
     }
 
     func show() {
@@ -1448,9 +1527,18 @@ final class SettingsWindow: NSObject {
     func refresh() {
         let s = controller.settings
         statusLabel.stringValue = controller.statusText
-        pcLabel.stringValue = s.isPaired
-            ? "PC 주소: " + s.hosts.joined(separator: ", ")
-            : "아직 PC 와 연결하지 않았습니다."
+        for i in 0..<Settings.maxPCs {
+            if i < s.pcs.count {
+                let pc = s.pcs[i]
+                let on = controller.connected && controller.connectedPC == pc.name
+                pcLabels[i].stringValue = (on ? "● " : "○ ") + pc.name + "  (" + pc.hosts.joined(separator: ", ") + ")"
+                pcLabels[i].textColor = .labelColor
+            } else {
+                pcLabels[i].stringValue = i == 0 ? "아직 PC 와 연결하지 않았습니다." : ""
+                pcLabels[i].textColor = .secondaryLabelColor
+            }
+            pcRemoveButtons[i].isHidden = i >= s.pcs.count
+        }
         for action in Action.allCases {
             let recording = controller.recording == action
             hotkeyLabels[action.rawValue].stringValue = recording ? "입력 대기 중…" : s.hotkeys[action.rawValue].text
@@ -1469,12 +1557,25 @@ final class SettingsWindow: NSObject {
 
     @objc private func pasteCode() {
         let text = NSPasteboard.general.string(forType: .string) ?? ""
-        if controller.settings.applyPairingCode(text) {
-            pairResult.stringValue = "적용했습니다"
+        switch controller.settings.applyPairingCode(text) {
+        case .added:
+            pairResult.stringValue = "PC 를 추가했습니다"
             controller.applyConnectionSettings()
-        } else {
+        case .updated:
+            pairResult.stringValue = "저장된 PC 의 주소를 고쳤습니다"
+            controller.applyConnectionSettings()
+        case .full:
+            pairResult.stringValue = "\(Settings.maxPCs)대가 찼습니다. 하나를 지우세요"
+        case .invalid:
             pairResult.stringValue = "연결 코드가 아닙니다"
         }
+        refresh()
+    }
+
+    @objc private func removePC(_ sender: NSButton) {
+        controller.settings.removePC(at: sender.tag)
+        pairResult.stringValue = ""
+        controller.applyConnectionSettings()
         refresh()
     }
 
@@ -1566,6 +1667,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastReceived: URL?
     var lastRemoteLock: TimeInterval = 0
     var lastActivity: TimeInterval = 0
+    var inputSourceBeforeRemote: TISInputSource?   // 키보드가 PC 로 넘어갈 때의 맥북 입력 소스
     var updateItem: NSMenuItem!
     let updater = Updater()
     var updateBusy = false
@@ -1578,6 +1680,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var mouseTap: CFMachPort?
 
     var connected = false
+    var connectedPC = ""     // 연결된 PC 의 이름
+    var pcMenu: NSMenu!
     var kbRemote = false     // 맥북 키보드 -> PC
     var ptrRemote = false    // 맥북 트랙패드 -> PC
     var pcMouse = false      // PC 마우스 -> 맥북
@@ -1628,6 +1732,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         badgeItem = NSMenuItem(title: "원격 조작 중일 때 화면 구석에 캐릭터 표시", action: #selector(toggleBadge), keyEquivalent: "")
         badgeItem.target = self
         menu.addItem(badgeItem)
+        pcMenu = NSMenu()
+        let pcItem = NSMenuItem(title: "연결할 PC", action: nil, keyEquivalent: "")
+        pcItem.submenu = pcMenu
+        menu.addItem(pcItem)
         let extras = NSMenu()
         for (i, option) in Option.allCases.enumerated() {
             let item = NSMenuItem(title: option.title, action: #selector(toggleOption(_:)), keyEquivalent: "")
@@ -1684,10 +1792,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         settingsWindow = SettingsWindow()
 
-        link.onState = { [weak self] up in self?.connectionChanged(up) }
+        link.onState = { [weak self] up, pc in self?.connectionChanged(up, pc) }
         link.onMessage = { [weak self] type, data in self?.received(type, data) }
         injector.onLeave = { [weak self] frac in self?.link.send(Msg.edgeLeave, be16(frac)) }
-        link.configure(hosts: settings.hosts, port: settings.port, key: settings.key)
+        link.configure(targets: settings.targets)
         link.start()
 
         // 손쉬운 사용 권한 요청 (처음 한 번 시스템 안내가 뜬다)
@@ -1701,12 +1809,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: 연결
 
     func applyConnectionSettings() {
-        link.configure(hosts: settings.hosts, port: settings.port, key: settings.key)
+        link.configure(targets: settings.targets)
+        updateUI()
     }
 
-    func connectionChanged(_ up: Bool) {
+    /// 메뉴의 '연결할 PC': -1 이면 저장된 PC 를 차례로 찾는다
+    @objc func choosePC(_ sender: NSMenuItem) {
+        settings.selectedPC = sender.tag
+        settings.save()
+        applyConnectionSettings()
+    }
+
+    func connectionChanged(_ up: Bool, _ pc: String) {
         connected = up
-        logLine(up ? "PC 연결됨" : "PC 연결 끊김")
+        connectedPC = up ? pc : ""
+        logLine(up ? "PC 연결됨: \(pc)" : "PC 연결 끊김: \(pc)")
         if !up {
             blobs.reset()
             blobQueue = []
@@ -1790,6 +1907,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         kbRemote = on
+        // PC 를 쓰는 동안 맥북의 한/영 상태가 바뀌지 않도록, 넘어가는 순간의 입력 소스를 기억해 둔다
+        inputSourceBeforeRemote = on ? TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() : nil
         logLine(on ? "키보드 → PC" : "키보드 → 맥북")
         if !on { link.send(Msg.releaseAll, []) } else { sendClipboard() }
         sendState()
@@ -1979,6 +2098,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         IOPMAssertionDeclareUserActivity("KeyHop" as CFString, kIOPMUserActiveLocal, &id)
     }
 
+    /// 키보드가 PC 로 가 있는 동안 맥북의 입력 소스가 바뀌었으면 넘어갈 때의 것으로 되돌린다.
+    /// 한/A 키로 바뀌는 시점이 누를 때인지 뗄 때인지 일정하지 않아 몇 번 확인한다.
+    private func keepInputSource() {
+        for delay in [0.05, 0.25, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.kbRemote, let saved = self.inputSourceBeforeRemote,
+                      let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+                      !CFEqual(current, saved) else { return }
+                TISSelectInputSource(saved)
+            }
+        }
+    }
+
     /// 음량·재생 키. true 를 돌려주면 맥북에는 전달되지 않는다.
     func handleSystemKey(_ event: CGEvent) -> Bool {
         if event.getIntegerValueField(.eventSourceUserData) == injectedMark { return false }
@@ -2085,8 +2217,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if type == .flagsChanged {
             if code == keyCapsLock {
                 resetTaps()
-                if kbRemote { link.send(Msg.tap, be16(Int(code))) }
-                return false   // 맥의 Caps Lock 처리는 건드리지 않는다
+                // 키보드가 PC 로 가 있으면 한/A(Caps Lock) 키도 PC 로만 보낸다.
+                // macOS 는 이 키로 입력 소스를 바꾸는 일을 이 앱보다 앞 단계에서 해 버릴 수 있어서,
+                // 삼키는 것에 더해 바뀐 입력 소스를 되돌려 놓는다.
+                guard kbRemote else { return false }   // 평소에는 맥의 처리를 건드리지 않는다
+                link.send(Msg.tap, be16(Int(code)))
+                keepInputSource()
+                return true
             }
             guard let flag = modifierFlag[code] else { return false }   // fn 등
             // 눌림/뗌 판정: 해당 종류의 플래그가 꺼졌으면 뗌, 켜져 있으면 이 키의 상태를 뒤집는다
@@ -2305,7 +2442,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let a = NSAlert()
         a.messageText = "KeyHop \(v) 으로 업데이트할까요?"
-        a.informativeText = "새 버전을 내려받아 앱을 교체하고 다시 실행합니다. 업데이트 후 손쉬운 사용 권한을 다시 허용해야 할 수 있습니다."
+        a.informativeText = "새 버전을 내려받아 앱을 교체하고 다시 실행합니다. 2.6.0 이하에서 올라오는 경우에만 손쉬운 사용 권한을 한 번 다시 허용해야 합니다."
         a.addButton(withTitle: "업데이트")
         a.addButton(withTitle: "취소")
         NSApp.activate(ignoringOtherApps: true)
@@ -2356,6 +2493,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         badgeItem.state = settings.showBadge ? .on : .off
         followItem.state = settings.kbFollow ? .on : .off
         for (i, option) in Option.allCases.enumerated() { optionItems[i].state = settings.isOn(option) ? .on : .off }
+        // 연결할 PC: 저장된 PC 가 바뀔 수 있어서 매번 다시 만든다
+        pcMenu.removeAllItems()
+        let auto = NSMenuItem(title: "자동 (저장된 PC 를 차례로 찾기)", action: #selector(choosePC(_:)), keyEquivalent: "")
+        auto.target = self
+        auto.tag = -1
+        auto.state = settings.selectedPC < 0 ? .on : .off
+        pcMenu.addItem(auto)
+        for (i, pc) in settings.pcs.enumerated() {
+            let item = NSMenuItem(title: pc.name + (connected && connectedPC == pc.name ? " — 연결됨" : ""),
+                                  action: #selector(choosePC(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            item.state = settings.selectedPC == i ? .on : .off
+            pcMenu.addItem(item)
+        }
         badge.update(settings.showBadge && pcMouse)
 
         var title = kbRemote ? "⌨ PC" : "⌨ Mac"
@@ -2374,7 +2526,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if kbRemote { parts.append("키보드 → PC") }
             if ptrRemote { parts.append("트랙패드 → PC") }
             if pcMouse { parts.append("PC 마우스 → 맥북") }
-            statusText = parts.isEmpty ? "PC 연결됨" : parts.joined(separator: ", ")
+            statusText = parts.isEmpty ? "PC 연결됨 (\(connectedPC))" : parts.joined(separator: ", ")
         }
         stateItem.title = statusText
 

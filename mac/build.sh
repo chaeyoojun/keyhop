@@ -27,7 +27,32 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 cp head-blank.png "$APP/Contents/Resources/head-blank.png"
 
 sed "s/__VERSION__/$VERSION/g" Info.plist > "$APP/Contents/Info.plist"
-codesign --force --sign - "$APP"
+
+# 서명. 임시 서명(-)은 빌드마다 앱의 신원이 달라져서, 업데이트할 때마다 macOS 가 다른 앱으로 보고
+# 손쉬운 사용 권한을 다시 요구한다. 늘 같은 인증서로 서명하면 신원이 유지되어 권한이 그대로 남는다.
+#   KEYHOP_SIGN_P12       서명 인증서(.p12)를 base64 로 바꾼 것 (배포 빌드: GitHub 저장소 비밀 값)
+#   KEYHOP_SIGN_PASSWORD  그 .p12 의 암호
+# 둘 다 없으면 임시 서명으로 빌드한다.
+if [ -n "$KEYHOP_SIGN_P12" ]; then
+  KC="$(pwd)/build/sign.keychain-db"
+  KCPW="$(uuidgen)"
+  security create-keychain -p "$KCPW" "$KC"
+  security set-keychain-settings "$KC"
+  security unlock-keychain -p "$KCPW" "$KC"
+  printf '%s' "$KEYHOP_SIGN_P12" | base64 --decode > build/sign.p12
+  security import build/sign.p12 -k "$KC" -P "$KEYHOP_SIGN_PASSWORD" -T /usr/bin/codesign >/dev/null
+  rm -f build/sign.p12
+  security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
+  SIGN_ID="$(security find-identity -p codesigning "$KC" | awk '$2 ~ /^[0-9A-F]{40}$/ {print $2; exit}')"
+  if [ -z "$SIGN_ID" ]; then echo "서명 인증서를 읽을 수 없습니다 (KEYHOP_SIGN_P12 / KEYHOP_SIGN_PASSWORD 확인)"; exit 1; fi
+  codesign --force --keychain "$KC" --timestamp=none --sign "$SIGN_ID" "$APP"
+  security delete-keychain "$KC"
+  echo "서명: 고정 인증서 ($SIGN_ID)"
+else
+  codesign --force --sign - "$APP"
+  echo "서명: 임시 서명 (업데이트하면 손쉬운 사용 권한을 다시 줘야 합니다)"
+fi
+codesign -d -r- "$APP" 2>&1 | tail -1
 
 if [ "$1" = "release" ]; then
   ln -s /Applications dist/Applications
