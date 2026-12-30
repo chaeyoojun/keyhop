@@ -8,6 +8,7 @@ import Network
 import CryptoKit
 import CommonCrypto
 import ServiceManagement
+import IOKit.pwr_mgt
 
 // MARK: - 진단 로그 (~/Library/Logs/KeyHop.log). 글자 키는 기록하지 않는다.
 
@@ -46,7 +47,29 @@ enum Msg {
     static let rawKey: UInt8 = 10      // PC 키보드 -> 맥북 (Windows 스캔코드)
     static let edgeEnter: UInt8 = 11   // PC 마우스가 화면 끝을 넘어 들어옴 [쪽, 위치(2)]
     static let edgeLeave: UInt8 = 12   // 맥북 화면 끝을 넘어 PC 로 돌아감 [위치(2)]
+    static let blob: UInt8 = 13        // 큰 데이터(클립보드·파일)의 조각 [종류, 플래그, 데이터…]
+    static let lock: UInt8 = 14        // 화면을 잠갔다: 그쪽도 잠가 달라
 }
+
+// 큰 데이터 조각 (Msg.blob). 프레임 하나가 512바이트를 넘을 수 없어서 잘라 보낸다.
+// 첫 조각의 데이터: 전체 길이(4) [+ 파일이면 이름 길이(2) + 이름(UTF-8)]. 내용은 그다음 조각부터 온다.
+enum Blob {
+    static let text: UInt8 = 1     // 클립보드 글자 (UTF-8)
+    static let image: UInt8 = 2    // 클립보드 그림 (PNG)
+    static let file: UInt8 = 3     // 파일
+    static let first: UInt8 = 1    // 플래그
+    static let last: UInt8 = 2
+    static let cancel: UInt8 = 4
+    static let chunk = 448
+    static let maxText = 4 << 20
+    static let maxImage = 32 << 20
+}
+
+// 음량·재생 키는 키코드가 없어서 Msg.key 에 0x300 + 종류로 실어 보낸다.
+// 종류: 0 음량 올림, 1 음량 내림, 7 음소거, 16 재생/일시정지, 17 다음, 18 이전, 19 빨리 감기, 20 되감기
+let mediaKeyBase = 0x300
+let mediaKeyTypes: Set<Int> = [0, 1, 7, 16, 17, 18, 19, 20]
+
 
 let flagShift: UInt64 = 0x20000
 let flagCtrl: UInt64 = 0x40000
@@ -80,6 +103,38 @@ let keyEscape: UInt16 = 53
 
 /// 이 앱이 직접 만든 마우스 이벤트 표시 (다시 가로채지 않기 위해)
 let injectedMark: Int64 = 0x4B425348
+
+// PC 키보드의 Ctrl·Alt·Win 을 맥북에 넣을 때 고를 수 있는 맥 수정 키 (왼쪽/오른쪽 키코드)
+let pcModifierChoices: [(id: String, title: String, left: CGKeyCode, right: CGKeyCode)] = [
+    ("cmd", "⌘ Command", 55, 54),
+    ("opt", "⌥ Option", 58, 61),
+    ("ctrl", "⌃ Control", 59, 62),
+]
+// 미리 정해 둔 조합. keys 는 PC 의 [Ctrl, Alt, Win] 이 될 맥 수정 키
+let pcModifierPresets: [(title: String, keys: [String])] = [
+    ("Windows 단축키에 맞춰 변환 (Ctrl→⌘, Alt→⌥, Win→⌃)", ["cmd", "opt", "ctrl"]),
+    ("맥북 키보드와 같은 자리 그대로 (Ctrl→⌃, Win→⌥, Alt→⌘)", ["ctrl", "cmd", "opt"]),
+    ("이름 그대로 (Ctrl→⌃, Alt→⌥, Win→⌘)", ["ctrl", "opt", "cmd"]),
+]
+
+// 메뉴의 '추가 기능'에서 켜고 끄는 것들
+enum Option: String, CaseIterable {
+    case clipboard, mediaKeys, scrollOut, scrollIn, lockTogether, keepAwake, receiveFiles
+
+    var title: String {
+        switch self {
+        case .clipboard: return "클립보드 공유"
+        case .mediaKeys: return "음량·재생 키도 PC 로 보내기"
+        case .scrollOut: return "PC 로 보내는 스크롤 방향 뒤집기"
+        case .scrollIn: return "PC 마우스의 스크롤 방향 뒤집기"
+        case .lockTogether: return "화면을 잠그면 PC 도 함께 잠그기"
+        case .keepAwake: return "입력을 PC 로 보내는 동안 잠들지 않기"
+        case .receiveFiles: return "PC 가 보낸 파일 받기"
+        }
+    }
+
+    var defaultValue: Bool { return self != .scrollOut && self != .scrollIn }
+}
 
 // MARK: - 설정
 
@@ -161,6 +216,10 @@ final class Settings {
     var pointerSpeed = 1.0
     var showBadge = true        // 전환되어 있는 동안 화면 구석에 상태 표시
     var kbFollow = true         // 키보드가 PC 마우스를 따라간다
+    var pcModifiers = pcModifierPresets[0].keys   // PC 의 [Ctrl, Alt, Win] 이 맥북에서 될 수정 키
+    var options: [String: Bool] = [:]             // '추가 기능' (없는 항목은 기본값)
+
+    func isOn(_ o: Option) -> Bool { return options[o.rawValue] ?? o.defaultValue }
 
     var isPaired: Bool { return !hosts.isEmpty && key.count == 32 }
 
@@ -194,6 +253,9 @@ final class Settings {
         if let b = o["showBadge"] as? Bool { showBadge = b }
         if let b = o["kbFollow"] as? Bool { kbFollow = b }
         if let s = o["pointerSpeed"] as? Double, s > 0.1, s < 10 { pointerSpeed = s }
+        if let m = o["pcModifiers"] as? [String], m.count == 3,
+           m.allSatisfy({ id in pcModifierChoices.contains { $0.id == id } }) { pcModifiers = m }
+        if let opts = o["options"] as? [String: Bool] { options = opts }
     }
 
     func save() {
@@ -206,6 +268,8 @@ final class Settings {
             "showBadge": showBadge,
             "kbFollow": kbFollow,
             "pointerSpeed": pointerSpeed,
+            "pcModifiers": pcModifiers,
+            "options": options,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted]) else { return }
         let url = fileURL
@@ -318,6 +382,31 @@ final class Link {
 
     func send(_ type: UInt8, _ data: [UInt8]) {
         queue.async { self.sendFrame(type: type, data: data) }
+    }
+
+    /// 큰 데이터를 여러 메시지로 나눠 보낸다. next 는 다음 메시지의 데이터를 돌려주고, 끝나면 nil 을 돌려준다.
+    /// 한꺼번에 밀어 넣지 않고 앞의 묶음이 나간 뒤에 다음 묶음을 보내서, 그 사이의 키·마우스 입력이 밀리지 않는다.
+    /// next 는 연결 스레드에서, done(성공 여부)은 메인 스레드에서 호출된다.
+    func sendStream(type: UInt8, next: @escaping () -> [UInt8]?, done: @escaping (Bool) -> Void) {
+        queue.async { self.pump(type: type, next: next, done: done) }
+    }
+
+    private func pump(type: UInt8, next: @escaping () -> [UInt8]?, done: @escaping (Bool) -> Void) {
+        guard ready, let c = conn else { DispatchQueue.main.async { done(false) }; return }
+        var batch: [[UInt8]] = []
+        var finished = false
+        while batch.count < 128 {
+            guard let d = next() else { finished = true; break }
+            batch.append(d)
+        }
+        if batch.isEmpty { DispatchQueue.main.async { done(true) }; return }
+        for (i, d) in batch.enumerated() {
+            guard i == batch.count - 1 else { sendFrame(type: type, data: d); continue }
+            sendFrame(type: type, data: d) { [weak self, weak c] ok in
+                guard let self = self, ok, let c = c, self.conn === c else { DispatchQueue.main.async { done(false) }; return }
+                if finished { DispatchQueue.main.async { done(true) } } else { self.pump(type: type, next: next, done: done) }
+            }
+        }
     }
 
     private func tick() {
@@ -434,8 +523,9 @@ final class Link {
         if wasReady { DispatchQueue.main.async { self.onState?(false) } }
     }
 
-    private func sendFrame(type: UInt8, data: [UInt8]) {
-        guard ready, let c = conn else { return }
+    /// then: 이 프레임이 나갔는지(연결 스레드에서 호출)
+    private func sendFrame(type: UInt8, data: [UInt8], then: ((Bool) -> Void)? = nil) {
+        guard ready, let c = conn else { then?(false); return }
         txSeq += 1
         var plain = [UInt8]()
         for shift in stride(from: 56, through: 0, by: -8) {
@@ -444,14 +534,15 @@ final class Link {
         plain.append(type)
         plain.append(contentsOf: data)
         let iv = randomBytes(16)
-        guard let cipher = aesCBC(encrypt: true, key: txEnc, iv: iv, input: plain) else { return }
+        guard let cipher = aesCBC(encrypt: true, key: txEnc, iv: iv, input: plain) else { then?(false); return }
         var body = iv + cipher
         let tag = hmacSHA256(txMac, body)
         body.append(contentsOf: tag)
         let frame = [UInt8(body.count >> 8), UInt8(body.count & 0xff)] + body
         c.send(content: Data(frame), completion: .contentProcessed { [weak self, weak c] error in
-            guard let self = self, let c = c, self.conn === c else { return }
+            guard let self = self, let c = c, self.conn === c else { then?(false); return }
             if error != nil { self.drop() }
+            then?(error == nil)
         })
     }
 }
@@ -608,11 +699,48 @@ final class PointerInjector {
 }
 
 // PC 키보드 입력(Windows 스캔코드)을 이 맥북에 넣는다.
-// 수정 키는 맥북 키보드를 PC 로 보낼 때의 반대로 바꾼다: Ctrl→⌘, Alt→⌥, Win→⌃. 한/영 키는 입력 소스 전환(⌃Space).
+// 수정 키는 기본으로 맥북 키보드를 PC 로 보낼 때의 반대로 바꾼다: Ctrl→⌘, Alt→⌥, Win→⌃ (설정에서 바꿀 수 있다).
+// 한/영 키는 입력 소스 전환(⌃Space).
 final class KeyInjector {
     private let source = CGEventSource(stateID: .hidSystemState)
     private var down = Set<CGKeyCode>()
     private var flags: UInt64 = 0
+    private var printScreenDown = false
+    private var modifierOverride: [Int: CGKeyCode] = [:]   // 설정에서 고른 Ctrl·Alt·Win 변환
+    // PC 키보드의 음량·재생 키 -> 맥의 미디어 키 종류. 스캔코드(확장) 또는 0x1000 | 가상키로 온다.
+    private let mediaMap: [Int: Int] = [
+        0x130: 0, 0x12E: 1, 0x120: 7, 0x122: 16, 0x119: 17, 0x110: 18,
+        0x10AF: 0, 0x10AE: 1, 0x10AD: 7, 0x10B3: 16, 0x10B0: 17, 0x10B1: 18,
+    ]
+
+    private func postMedia(_ kind: Int, _ isDown: Bool) {
+        let state = isDown ? 0xA : 0xB
+        guard let e = NSEvent.otherEvent(with: .systemDefined, location: .zero,
+                                         modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8)),
+                                         timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
+                                         data1: (kind << 16) | (state << 8), data2: -1)?.cgEvent else { return }
+        e.setIntegerValueField(.eventSourceUserData, value: injectedMark)
+        e.post(tap: .cghidEventTap)
+    }
+
+    /// 화면 잠금 (⌃⌘Q)
+    func lockScreen() {
+        releaseAll()
+        post(12, true, flags: 0x140000)
+        post(12, false, flags: 0x140000)
+    }
+
+    /// keys: PC 의 [Ctrl, Alt, Win] 이 될 맥 수정 키 (pcModifierChoices 의 id)
+    func configure(_ keys: [String]) {
+        releaseAll()   // 눌린 채로 바뀌면 떼는 신호가 다른 키로 가서 눌린 채 남는다
+        let scans: [(left: Int, right: Int)] = [(0x1D, 0x11D), (0x38, 0x138), (0x15B, 0x15C)]
+        modifierOverride = [:]
+        for (i, id) in keys.enumerated() where i < scans.count {
+            guard let c = pcModifierChoices.first(where: { $0.id == id }) else { continue }
+            modifierOverride[scans[i].left] = c.left
+            modifierOverride[scans[i].right] = c.right
+        }
+    }
 
     // Windows 스캔코드(확장 키는 +0x100) -> 맥 키코드
     private let map: [Int: CGKeyCode] = [
@@ -648,15 +776,21 @@ final class KeyInjector {
 
     /// code: 스캔코드 | 0x100(확장 키), 또는 0x1000 | Windows 가상키
     func key(code: Int, down isDown: Bool) {
+        if let kind = mediaMap[code & 0x1000 != 0 ? code & 0x10FF : code & 0x1FF] {
+            postMedia(kind, isDown)
+            return
+        }
         if code & 0x1000 != 0 {
             // 한/영 키: 입력 소스 전환 (macOS 기본 단축키 ⌃Space)
             if code & 0xFF == 0x15 && isDown {
                 post(49, true, flags: 0x40000)
                 post(49, false, flags: 0x40000)
             }
+            if code & 0xFF == 0x2C { printScreen(isDown) }
             return
         }
-        guard let k = map[code & 0x1FF] else { return }
+        if code & 0x1FF == 0x137 { printScreen(isDown); return }   // 스캔코드로 온 PrtSc
+        guard let k = modifierOverride[code & 0x1FF] ?? map[code & 0x1FF] else { return }
         if isDown { down.insert(k) } else if down.remove(k) == nil { return }
         if k == 57 {   // Caps Lock
             post(k, isDown, flags: flags, modifier: true)
@@ -672,7 +806,18 @@ final class KeyInjector {
         }
     }
 
+    /// PrtSc: 맥의 화면 캡처 단축키로 바꾼다. PrtSc -> ⌘⇧3(전체 화면), Shift+PrtSc -> ⌘⇧4(영역 선택)
+    private func printScreen(_ isDown: Bool) {
+        guard isDown else { printScreenDown = false; return }
+        if printScreenDown { return }   // 키 반복
+        printScreenDown = true
+        let key: CGKeyCode = flags & 0x20000 != 0 ? 21 : 20
+        post(key, true, flags: 0x120000)
+        post(key, false, flags: 0x120000)
+    }
+
     func releaseAll() {
+        printScreenDown = false
         for k in Array(down) where modifierMask[k] == nil && k != 57 { down.remove(k); post(k, false, flags: flags) }
         for k in Array(down) {
             down.remove(k)
@@ -680,6 +825,233 @@ final class KeyInjector {
             post(k, false, flags: flags, modifier: true)
         }
         flags = 0
+    }
+}
+
+// MARK: - 클립보드·파일 주고받기
+
+/// 데이터를 Msg.blob 조각으로 잘라 준다 (Link.sendStream 의 next 로 쓴다. 연결 스레드에서 호출된다)
+final class BlobSource {
+    let kind: UInt8
+    let total: Int
+    let name: String?
+    private var header: [UInt8]?
+    private let read: (Int) -> [UInt8]?   // 다음 n 바이트. 못 읽으면 nil
+    private var remaining: Int
+    private var finished = false
+    private var sinceReport = 0
+    /// 보낸 바이트 수 (메인 스레드에서 가끔 호출된다)
+    var onProgress: ((Int) -> Void)?
+
+    init(kind: UInt8, total: Int, name: String?, read: @escaping (Int) -> [UInt8]?) {
+        self.kind = kind
+        self.total = total
+        self.name = name
+        self.read = read
+        remaining = total
+        var h: [UInt8] = [UInt8(total >> 24 & 0xff), UInt8(total >> 16 & 0xff), UInt8(total >> 8 & 0xff), UInt8(total & 0xff)]
+        if let name = name {
+            let n = Array(name.utf8)
+            h += be16(n.count) + n
+        }
+        header = h
+    }
+
+    convenience init(kind: UInt8, bytes: [UInt8]) {
+        var offset = 0
+        self.init(kind: kind, total: bytes.count, name: nil) { n in
+            let part = Array(bytes[offset..<(offset + n)])
+            offset += n
+            return part
+        }
+    }
+
+    func next() -> [UInt8]? {
+        if finished { return nil }
+        if let h = header {
+            header = nil
+            if remaining == 0 { finished = true }
+            return [kind, Blob.first | (remaining == 0 ? Blob.last : 0)] + h
+        }
+        let n = min(Blob.chunk, remaining)
+        guard let part = read(n), part.count == n else {
+            finished = true
+            return [kind, Blob.cancel]   // 읽다가 실패: 받는 쪽이 지금까지 받은 것을 버리게 한다
+        }
+        remaining -= n
+        sinceReport += n
+        if sinceReport >= 256 * 1024 || remaining == 0 {
+            sinceReport = 0
+            let sent = total - remaining
+            if let report = onProgress { DispatchQueue.main.async { report(sent) } }
+        }
+        if remaining == 0 { finished = true }
+        return [kind, remaining == 0 ? Blob.last : 0] + part
+    }
+}
+
+/// 받은 Msg.blob 조각을 모아 클립보드 내용이나 파일로 만든다 (메인 스레드)
+final class BlobReceiver {
+    private final class Incoming {
+        var total = 0
+        var got = 0
+        var data: [UInt8] = []
+        var handle: FileHandle?
+        var temp: URL?
+        var name = ""
+    }
+    private var incoming: [UInt8: Incoming] = [:]
+    var acceptClipboard: () -> Bool = { true }
+    var acceptFiles: () -> Bool = { true }
+    var onClipboard: ((UInt8, [UInt8]) -> Void)?
+    var onFileProgress: ((String, Int, Int) -> Void)?   // 이름, 받은 바이트, 전체
+    var onFile: ((URL?) -> Void)?                        // 다 받았다 (nil 이면 실패)
+
+    private var downloads: URL {
+        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+    }
+
+    /// 상대가 보낸 이름에서 폴더 경로를 떼고, 파일 이름으로 쓸 수 없는 글자를 바꾼다
+    static func safeName(_ raw: String) -> String {
+        var name = (raw.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        name = String(name.unicodeScalars.map { $0.value < 32 || $0 == ":" || $0 == "/" ? "_" : Character($0) })
+        while name.hasPrefix(".") { name.removeFirst() }
+        if name.count > 200 { name = String(name.prefix(200)) }
+        return name.isEmpty ? "받은 파일" : name
+    }
+
+    private func discard(_ kind: UInt8) {
+        guard let inc = incoming.removeValue(forKey: kind) else { return }
+        try? inc.handle?.close()
+        if let t = inc.temp {
+            try? FileManager.default.removeItem(at: t)
+            onFile?(nil)
+        }
+    }
+
+    func reset() {
+        for kind in Array(incoming.keys) { discard(kind) }
+    }
+
+    func handle(_ d: [UInt8]) {
+        guard d.count >= 2 else { return }
+        let kind = d[0]
+        let flags = d[1]
+        let body = d[2...]
+        if flags & Blob.cancel != 0 { discard(kind); return }
+
+        if flags & Blob.first != 0 {
+            discard(kind)
+            guard body.count >= 4 else { return }
+            let b = Array(body)
+            let inc = Incoming()
+            inc.total = (Int(b[0]) << 24) | (Int(b[1]) << 16) | (Int(b[2]) << 8) | Int(b[3])
+            switch kind {
+            case Blob.text:
+                guard acceptClipboard(), inc.total <= Blob.maxText else { return }
+            case Blob.image:
+                guard acceptClipboard(), inc.total <= Blob.maxImage else { return }
+            case Blob.file:
+                guard acceptFiles(), b.count >= 6 else { return }
+                let n = (Int(b[4]) << 8) | Int(b[5])
+                guard b.count >= 6 + n else { return }
+                inc.name = BlobReceiver.safeName(String(decoding: b[6..<(6 + n)], as: UTF8.self))
+                let temp = downloads.appendingPathComponent(".keyhop-" + UUID().uuidString + ".part")
+                guard FileManager.default.createFile(atPath: temp.path, contents: nil),
+                      let h = try? FileHandle(forWritingTo: temp) else {
+                    logLine("받을 파일을 만들 수 없음 (다운로드 폴더 권한을 확인하세요)")
+                    onFile?(nil)
+                    return
+                }
+                inc.temp = temp
+                inc.handle = h
+            default:
+                return
+            }
+            incoming[kind] = inc
+        } else {
+            guard let inc = incoming[kind] else { return }
+            guard inc.got + body.count <= inc.total else { discard(kind); return }
+            if let h = inc.handle {
+                do { try h.write(contentsOf: Data(body)) } catch { discard(kind); return }
+                let before = inc.got
+                inc.got += body.count
+                if before >> 18 != inc.got >> 18 { onFileProgress?(inc.name, inc.got, inc.total) }
+            } else {
+                inc.data.append(contentsOf: body)
+                inc.got += body.count
+            }
+        }
+
+        guard flags & Blob.last != 0, let inc = incoming[kind] else { return }
+        guard inc.got == inc.total else { discard(kind); return }
+        incoming[kind] = nil
+        guard let temp = inc.temp else {
+            onClipboard?(kind, inc.data)
+            return
+        }
+        try? inc.handle?.close()
+        // 같은 이름이 있으면 "이름 (2).확장자" 처럼 번호를 붙인다
+        let ext = (inc.name as NSString).pathExtension
+        let stem = (inc.name as NSString).deletingPathExtension
+        var dest = downloads.appendingPathComponent(inc.name)
+        var n = 2
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dest = downloads.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+            n += 1
+        }
+        do {
+            try FileManager.default.moveItem(at: temp, to: dest)
+            onFile?(dest)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            onFile?(nil)
+        }
+    }
+}
+
+/// 이 맥의 클립보드를 읽고 쓴다. 마지막으로 주고받은 뒤에 바뀌었을 때만 보낸다.
+final class ClipboardSync {
+    private var lastChange = NSPasteboard.general.changeCount   // 앱을 켜기 전부터 있던 내용은 보내지 않는다
+    // 암호 관리 프로그램 등이 '기록하지 말라'고 표시해 둔 내용
+    private let privateTypes: Set<String> = [
+        "org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType",
+    ]
+
+    /// 보낼 내용 (종류, 데이터). 바뀐 것이 없거나 보낼 수 없는 내용이면 nil.
+    func changed() -> (UInt8, [UInt8])? {
+        let pb = NSPasteboard.general
+        guard pb.changeCount != lastChange else { return nil }
+        lastChange = pb.changeCount
+        if (pb.types ?? []).contains(where: { privateTypes.contains($0.rawValue) }) { return nil }
+        if let s = pb.string(forType: .string), !s.isEmpty {
+            let bytes = Array(s.utf8)
+            return bytes.count <= Blob.maxText ? (Blob.text, bytes) : nil
+        }
+        var png = pb.data(forType: .png)
+        if png == nil, let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff) {
+            png = rep.representation(using: .png, properties: [:])
+        }
+        if let png = png, !png.isEmpty, png.count <= Blob.maxImage { return (Blob.image, [UInt8](png)) }
+        return nil
+    }
+
+    func apply(kind: UInt8, data: [UInt8]) {
+        let pb = NSPasteboard.general
+        if kind == Blob.text {
+            guard let s = String(bytes: data, encoding: .utf8) else { return }
+            pb.clearContents()
+            pb.setString(s, forType: .string)
+        } else {
+            let png = Data(data)
+            guard let rep = NSBitmapImageRep(data: png) else { return }
+            pb.clearContents()
+            pb.declareTypes([.png, .tiff], owner: nil)
+            pb.setData(png, forType: .png)
+            if let tiff = rep.tiffRepresentation { pb.setData(tiff, forType: .tiff) }
+        }
+        lastChange = pb.changeCount
     }
 }
 
@@ -963,11 +1335,13 @@ final class SettingsWindow: NSObject {
     private let loginCheck = NSButton(checkboxWithTitle: "로그인할 때 자동으로 실행", target: nil, action: nil)
     private let speedPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let speeds: [Double] = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+    private let presetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var modifierPopups: [NSPopUpButton] = []   // PC 의 Ctrl, Alt, Win 순서
     private let width: CGFloat = 500
-    private let height: CGFloat = 470
+    private let height: CGFloat = 610
 
     override init() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 470),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 610),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
         window.title = "KeyHop 설정"
@@ -1026,22 +1400,43 @@ final class SettingsWindow: NSObject {
         note("'변경'을 누른 뒤 원하는 조합(예: ⌃⌥⌘M)을 누르거나, 수정 키 하나를 빠르게 두 번 누르세요. Esc 로 취소합니다.",
              top: 302, h: 30)
 
+        header("PC 키보드 → 맥북 수정 키", top: 344)
+        for p in pcModifierPresets { presetPopup.addItem(withTitle: p.title) }
+        presetPopup.addItem(withTitle: "직접 지정")
+        presetPopup.target = self
+        presetPopup.action = #selector(changePreset)
+        place(presetPopup, x: 17, top: 368, w: width - 34, h: 26)
+        for (i, name) in ["Ctrl", "Alt", "Win"].enumerated() {
+            let x = 20 + CGFloat(i) * 156
+            let label = NSTextField(labelWithString: name + " →")
+            place(label, x: x, top: 407, w: 44, h: 18)
+            let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+            for c in pcModifierChoices { popup.addItem(withTitle: c.title) }
+            popup.tag = i
+            popup.target = self
+            popup.action = #selector(changeModifier(_:))
+            place(popup, x: x + 42, top: 402, w: 108, h: 26)
+            modifierPopups.append(popup)
+        }
+        note("PC 마우스가 맥북에 와 있는 동안 PC 키보드의 Ctrl·Alt·Win 이 맥북에서 어떤 키가 될지 정합니다. 왼쪽·오른쪽 키에 똑같이 적용됩니다.",
+             top: 436, h: 30)
+
         linkCheck.target = self
         linkCheck.action = #selector(toggleLink)
-        place(linkCheck, x: 18, top: 344, w: width - 40, h: 20)
+        place(linkCheck, x: 18, top: 484, w: width - 40, h: 20)
 
         let speedLabel = NSTextField(labelWithString: "트랙패드 → PC 속도")
-        place(speedLabel, x: 20, top: 377, w: 140, h: 18)
+        place(speedLabel, x: 20, top: 517, w: 140, h: 18)
         for s in speeds { speedPopup.addItem(withTitle: s == 1.0 ? "1× (기본)" : "\(s)×") }
         speedPopup.target = self
         speedPopup.action = #selector(changeSpeed)
-        place(speedPopup, x: 164, top: 372, w: 120, h: 26)
+        place(speedPopup, x: 164, top: 512, w: 120, h: 26)
 
         loginCheck.target = self
         loginCheck.action = #selector(toggleLogin)
-        place(loginCheck, x: 18, top: 408, w: width - 40, h: 20)
+        place(loginCheck, x: 18, top: 548, w: width - 40, h: 20)
 
-        note("트랙패드를 PC 로 보내는 동안에는 맥북 화면을 클릭할 수 없습니다. 단축키로 되돌리세요.", top: 436, h: 18)
+        note("트랙패드를 PC 로 보내는 동안에는 맥북 화면을 클릭할 수 없습니다. 단축키로 되돌리세요.", top: 576, h: 18)
     }
 
     func show() {
@@ -1063,6 +1458,11 @@ final class SettingsWindow: NSObject {
         }
         linkCheck.state = s.linkPointer ? .on : .off
         if let i = speeds.firstIndex(of: s.pointerSpeed) { speedPopup.selectItem(at: i) }
+        // 고른 조합이 미리 정해 둔 것과 같으면 그 이름을, 아니면 '직접 지정'을 보여 준다
+        presetPopup.selectItem(at: pcModifierPresets.firstIndex { $0.keys == s.pcModifiers } ?? pcModifierPresets.count)
+        for (i, popup) in modifierPopups.enumerated() where i < s.pcModifiers.count {
+            if let c = pcModifierChoices.firstIndex(where: { $0.id == s.pcModifiers[i] }) { popup.selectItem(at: c) }
+        }
         loginCheck.state = loginItemEnabled() ? .on : .off
         if #available(macOS 13.0, *) { loginCheck.isEnabled = true } else { loginCheck.isEnabled = false }
     }
@@ -1102,6 +1502,27 @@ final class SettingsWindow: NSObject {
         controller.settings.save()
     }
 
+    @objc private func changePreset() {
+        let i = presetPopup.indexOfSelectedItem
+        guard i >= 0, i < pcModifierPresets.count else { return }   // '직접 지정'은 아래 세 칸으로 정한다
+        applyModifiers(pcModifierPresets[i].keys)
+    }
+
+    @objc private func changeModifier(_ sender: NSPopUpButton) {
+        let c = sender.indexOfSelectedItem
+        guard sender.tag >= 0, sender.tag < 3, c >= 0, c < pcModifierChoices.count else { return }
+        var keys = controller.settings.pcModifiers
+        keys[sender.tag] = pcModifierChoices[c].id
+        applyModifiers(keys)
+    }
+
+    private func applyModifiers(_ keys: [String]) {
+        controller.settings.pcModifiers = keys
+        controller.settings.save()
+        controller.keyInjector.configure(keys)
+        refresh()
+    }
+
     @objc private func toggleLogin() {
         setLoginItem(loginCheck.state == .on)
         refresh()
@@ -1127,7 +1548,7 @@ func setLoginItem(_ on: Bool) {
 
 // MARK: - 앱
 
-final class Controller: NSObject, NSApplicationDelegate {
+final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let settings = Settings()
     let link = Link()
     let injector = PointerInjector()
@@ -1135,6 +1556,16 @@ final class Controller: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var badgeItem: NSMenuItem!
     var followItem: NSMenuItem!
+    var optionItems: [NSMenuItem] = []
+    var transferItem: NSMenuItem!     // 파일을 주고받는 동안의 진행 상황
+    var receivedItem: NSMenuItem!     // 마지막으로 받은 파일
+    let clipboard = ClipboardSync()
+    let blobs = BlobReceiver()
+    var blobQueue: [BlobSource] = []  // 보내려고 기다리는 클립보드·파일 (한 번에 하나씩 보낸다)
+    var blobBusy = false
+    var lastReceived: URL?
+    var lastRemoteLock: TimeInterval = 0
+    var lastActivity: TimeInterval = 0
     var updateItem: NSMenuItem!
     let updater = Updater()
     var updateBusy = false
@@ -1175,6 +1606,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             for old in NSRunningApplication.runningApplications(withBundleIdentifier: id) { old.terminate() }
         }
         settings.load()
+        keyInjector.configure(settings.pcModifiers)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
@@ -1196,6 +1628,30 @@ final class Controller: NSObject, NSApplicationDelegate {
         badgeItem = NSMenuItem(title: "원격 조작 중일 때 화면 구석에 캐릭터 표시", action: #selector(toggleBadge), keyEquivalent: "")
         badgeItem.target = self
         menu.addItem(badgeItem)
+        let extras = NSMenu()
+        for (i, option) in Option.allCases.enumerated() {
+            let item = NSMenuItem(title: option.title, action: #selector(toggleOption(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            extras.addItem(item)
+            optionItems.append(item)
+        }
+        let extrasItem = NSMenuItem(title: "추가 기능", action: nil, keyEquivalent: "")
+        extrasItem.submenu = extras
+        menu.addItem(extrasItem)
+        menu.addItem(NSMenuItem.separator())
+        let sendItem = NSMenuItem(title: "PC 로 파일 보내기…", action: #selector(chooseFiles), keyEquivalent: "")
+        sendItem.target = self
+        menu.addItem(sendItem)
+        transferItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        transferItem.isEnabled = false
+        transferItem.isHidden = true
+        menu.addItem(transferItem)
+        receivedItem = NSMenuItem(title: "", action: #selector(revealReceived), keyEquivalent: "")
+        receivedItem.target = self
+        receivedItem.isHidden = true
+        menu.addItem(receivedItem)
+        menu.addItem(NSMenuItem.separator())
         updateItem = NSMenuItem(title: "", action: #selector(updateClicked), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
@@ -1208,6 +1664,23 @@ final class Controller: NSObject, NSApplicationDelegate {
         quit.target = self
         menu.addItem(quit)
         statusItem.menu = menu
+        // 메뉴 막대 아이콘에 파일을 끌어다 놓으면 PC 로 보낸다
+        if let w = statusItem.button?.window {
+            w.registerForDraggedTypes([.fileURL])
+            w.delegate = self
+        }
+
+        blobs.acceptClipboard = { [weak self] in self?.settings.isOn(.clipboard) ?? false }
+        blobs.acceptFiles = { [weak self] in self?.settings.isOn(.receiveFiles) ?? false }
+        blobs.onClipboard = { [weak self] kind, data in self?.clipboard.apply(kind: kind, data: data) }
+        blobs.onFileProgress = { [weak self] name, got, total in
+            self?.showTransfer("받는 중: \(name) (\(total > 0 ? got * 100 / total : 100)%)")
+        }
+        blobs.onFile = { [weak self] url in self?.fileReceived(url) }
+        // 이 맥의 화면이 잠기면 PC 도 잠근다
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in self?.screenLocked() }
 
         settingsWindow = SettingsWindow()
 
@@ -1235,6 +1708,10 @@ final class Controller: NSObject, NSApplicationDelegate {
         connected = up
         logLine(up ? "PC 연결됨" : "PC 연결 끊김")
         if !up {
+            blobs.reset()
+            blobQueue = []
+            blobBusy = false
+            showTransfer(nil)
             // 연결이 끊기면 모든 입력을 맥북으로 되돌린다
             let wasActive = kbRemote || ptrRemote || pcMouse
             kbRemote = false
@@ -1267,6 +1744,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                 keyInjector.releaseAll()
             }
             // 키보드가 마우스를 따라간다: 마우스가 맥북에 오면 키보드도 맥북, PC 로 가면 키보드도 PC
+            if !on { sendClipboard() }   // 마우스가 PC 로 돌아간다: 이 맥에서 복사한 것을 넘겨준다
             if settings.kbFollow && connected && keyTap != nil { setKeyboard(!on, sound: false) }
             NSSound(named: on ? "Tink" : "Pop")?.play()
             updateUI()
@@ -1278,7 +1756,14 @@ final class Controller: NSObject, NSApplicationDelegate {
             injector.button(Int(d[0]), down: d[1] != 0)
         case Msg.scroll:
             guard pcMouse, d.count >= 4 else { return }
-            injector.scroll(dy: s16(d, 0), dx: s16(d, 2))
+            injector.scroll(dy: settings.isOn(.scrollIn) ? -s16(d, 0) : s16(d, 0), dx: s16(d, 2))
+        case Msg.blob:
+            blobs.handle(d)
+        case Msg.lock:
+            guard settings.isOn(.lockTogether) else { return }
+            logLine("PC 가 잠김 -> 맥북도 잠금")
+            lastRemoteLock = ProcessInfo.processInfo.systemUptime
+            keyInjector.lockScreen()
         case Msg.rawKey:
             guard pcMouse, d.count >= 3 else { return }
             keyInjector.key(code: (Int(d[0]) << 8) | Int(d[1]), down: d[2] != 0)
@@ -1306,7 +1791,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
         kbRemote = on
         logLine(on ? "키보드 → PC" : "키보드 → 맥북")
-        if !on { link.send(Msg.releaseAll, []) }
+        if !on { link.send(Msg.releaseAll, []) } else { sendClipboard() }
         sendState()
         if settings.linkPointer { setPointer(on, sound: false) }
         if sound { NSSound(named: on ? "Tink" : "Pop")?.play() }
@@ -1332,6 +1817,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             stopPointerCapture()
         }
         logLine(on ? "트랙패드 → PC" : "트랙패드 → 맥북")
+        if on { sendClipboard() }
         sendState()
         if sound { NSSound(named: on ? "Tink" : "Pop")?.play() }
         updateUI()
@@ -1372,12 +1858,146 @@ final class Controller: NSObject, NSApplicationDelegate {
         updateUI()
     }
 
+    // MARK: 클립보드·파일
+
+    /// 입력이 PC 로 넘어갈 때 부른다. 마지막으로 주고받은 뒤에 클립보드가 바뀌었으면 PC 로 보낸다.
+    func sendClipboard() {
+        guard connected, settings.isOn(.clipboard), let (kind, bytes) = clipboard.changed() else { return }
+        enqueue(BlobSource(kind: kind, bytes: bytes))
+    }
+
+    private func enqueue(_ source: BlobSource) {
+        blobQueue.append(source)
+        pumpBlobs()
+    }
+
+    private func pumpBlobs() {
+        guard !blobBusy, connected, !blobQueue.isEmpty else { return }
+        let source = blobQueue.removeFirst()
+        blobBusy = true
+        if let name = source.name {
+            showTransfer("보내는 중: \(name)")
+            source.onProgress = { [weak self] sent in
+                self?.showTransfer("보내는 중: \(name) (\(source.total > 0 ? sent * 100 / source.total : 100)%)")
+            }
+        }
+        link.sendStream(type: Msg.blob, next: { source.next() }, done: { [weak self] ok in
+            guard let self = self else { return }
+            self.blobBusy = false
+            if let name = source.name {
+                logLine(ok ? "파일 보냄: \(name)" : "파일 보내기 실패: \(name)")
+                self.showTransfer(nil)
+                if ok && self.blobQueue.isEmpty { NSSound(named: "Glass")?.play() }
+            }
+            self.pumpBlobs()
+        })
+    }
+
+    func showTransfer(_ text: String?) {
+        transferItem.title = text ?? ""
+        transferItem.isHidden = text == nil
+    }
+
+    func sendFiles(_ urls: [URL]) {
+        guard connected else { NSSound.beep(); return }
+        var skipped = 0
+        for url in urls {
+            var isDir: ObjCBool = false
+            let name = url.lastPathComponent
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
+                  name.utf8.count <= 400,
+                  let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+                  size.int64Value <= 0xFFFF_FFFF,
+                  let h = try? FileHandle(forReadingFrom: url) else {
+                skipped += 1
+                continue
+            }
+            enqueue(BlobSource(kind: Blob.file, total: size.intValue, name: name) { n in
+                guard let d = try? h.read(upToCount: n) else { return nil }
+                return [UInt8](d)
+            })
+        }
+        if skipped > 0 { infoAlert("폴더와 4GB 가 넘는 파일은 보낼 수 없어서 \(skipped)개를 건너뛰었습니다.") }
+    }
+
+    func fileReceived(_ url: URL?) {
+        showTransfer(nil)
+        guard let url = url else { logLine("파일 받기 실패"); return }
+        logLine("파일 받음: \(url.lastPathComponent)")
+        lastReceived = url
+        receivedItem.title = "받은 파일 보기: \(url.lastPathComponent)"
+        receivedItem.isHidden = false
+        NSSound(named: "Glass")?.play()
+    }
+
+    @objc func chooseFiles() {
+        guard connected else { NSSound.beep(); return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "보내기"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK { sendFiles(panel.urls) }
+    }
+
+    @objc func revealReceived() {
+        if let url = lastReceived { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    // 메뉴 막대 아이콘에 끌어다 놓기 (창이 받은 끌어다 놓기 신호를 delegate 로 넘겨준다)
+    @objc func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        return connected ? .copy : []
+    }
+
+    @objc func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL],
+              !urls.isEmpty else { return false }
+        sendFiles(urls)
+        return true
+    }
+
+    // MARK: 잠금·잠들지 않기
+
+    func screenLocked() {
+        // PC 가 잠겨서 따라 잠근 직후라면 다시 알리지 않는다
+        guard connected, settings.isOn(.lockTogether),
+              ProcessInfo.processInfo.systemUptime - lastRemoteLock > 5 else { return }
+        logLine("맥북이 잠김 -> PC 도 잠금")
+        link.send(Msg.lock, [])
+    }
+
+    /// 입력을 PC 로 보내는 동안에는 이 맥에 입력이 없는 것으로 보여 화면이 꺼지고 잠든다.
+    /// 보낸 입력도 사용자의 활동으로 알려서 그러지 않게 한다 (20초에 한 번).
+    private func noteActivity() {
+        guard settings.isOn(.keepAwake) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastActivity > 20 else { return }
+        lastActivity = now
+        var id: IOPMAssertionID = 0
+        IOPMAssertionDeclareUserActivity("KeyHop" as CFString, kIOPMUserActiveLocal, &id)
+    }
+
+    /// 음량·재생 키. true 를 돌려주면 맥북에는 전달되지 않는다.
+    func handleSystemKey(_ event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.eventSourceUserData) == injectedMark { return false }
+        guard kbRemote, settings.isOn(.mediaKeys),
+              let e = NSEvent(cgEvent: event), e.type == .systemDefined, e.subtype.rawValue == 8 else { return false }
+        let kind = (e.data1 & 0xFFFF0000) >> 16
+        let state = (e.data1 & 0xFF00) >> 8
+        guard mediaKeyTypes.contains(kind), state == 0xA || state == 0xB else { return false }
+        sendKey(UInt16(mediaKeyBase + kind), down: state == 0xA)
+        return true
+    }
+
     // MARK: 입력 가로채기
 
     func installTaps() {
         let keyMask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
             | (CGEventMask(1) << CGEventType.keyUp.rawValue)
             | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+            | (CGEventMask(1) << 14)   // NSEventType.systemDefined: 음량·재생 키
         let createdKeyTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -1388,6 +2008,9 @@ final class Controller: NSObject, NSApplicationDelegate {
                     logLine("키 가로채기가 꺼짐 -> 다시 켬")
                     if let t = controller.keyTap { CGEvent.tapEnable(tap: t, enable: true) }
                     return Unmanaged.passUnretained(event)
+                }
+                if type.rawValue == 14 {
+                    return controller.handleSystemKey(event) ? nil : Unmanaged.passUnretained(event)
                 }
                 return controller.handleKey(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
             },
@@ -1448,6 +2071,7 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     private func sendKey(_ code: UInt16, down: Bool) {
         link.send(Msg.key, be16(Int(code)) + [down ? 1 : 0])
+        if down { noteActivity() }
     }
 
     /// 키 이벤트 처리. true 를 돌려주면 맥북에는 입력되지 않는다.
@@ -1569,6 +2193,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     func handleMouse(type: CGEventType, event: CGEvent) -> Bool {
         if event.getIntegerValueField(.eventSourceUserData) == injectedMark { return false }
         guard ptrRemote else { return false }
+        noteActivity()
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -1603,6 +2228,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                 vx = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2)) * 120
             }
             vx = -vx   // 가로 방향은 부호가 반대
+            if settings.isOn(.scrollOut) { vy = -vy }
             accScrollY += vy
             accScrollX += vx
             let sy = Int(accScrollY.rounded(.towardZero))
@@ -1712,6 +2338,14 @@ final class Controller: NSObject, NSApplicationDelegate {
         updateUI()
     }
 
+    @objc func toggleOption(_ sender: NSMenuItem) {
+        guard sender.tag >= 0, sender.tag < Option.allCases.count else { return }
+        let option = Option.allCases[sender.tag]
+        settings.options[option.rawValue] = !settings.isOn(option)
+        settings.save()
+        updateUI()
+    }
+
     @objc func toggleBadge() {
         settings.showBadge.toggle()
         settings.save()
@@ -1721,6 +2355,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     func updateUI() {
         badgeItem.state = settings.showBadge ? .on : .off
         followItem.state = settings.kbFollow ? .on : .off
+        for (i, option) in Option.allCases.enumerated() { optionItems[i].state = settings.isOn(option) ? .on : .off }
         badge.update(settings.showBadge && pcMouse)
 
         var title = kbRemote ? "⌨ PC" : "⌨ Mac"

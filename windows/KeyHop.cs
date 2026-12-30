@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -47,6 +48,8 @@ namespace KeyHop
         [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
         [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
+        [DllImport("user32.dll")] public static extern bool LockWorkStation();
+        [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     }
 
     static class Log
@@ -80,7 +83,37 @@ namespace KeyHop
     {
         public const byte Ping = 0, Key = 1, Tap = 2, ReleaseAll = 3, MacState = 4,
             MouseMove = 5, MouseButton = 6, Scroll = 7, PcMouseRequest = 8, PcMouseState = 9, RawKey = 10,
-            EdgeEnter = 11, EdgeLeave = 12;
+            EdgeEnter = 11, EdgeLeave = 12,
+            Blob = 13,   // 큰 데이터(클립보드·파일)의 조각 [종류, 플래그, 데이터…]
+            Lock = 14;   // 화면을 잠갔다: 그쪽도 잠가 달라
+    }
+
+    // 큰 데이터 조각 (Msg.Blob). 프레임 하나가 512바이트를 넘을 수 없어서 잘라 보낸다.
+    // 첫 조각의 데이터: 전체 길이(4) [+ 파일이면 이름 길이(2) + 이름(UTF-8)]. 내용은 그다음 조각부터 온다.
+    static class Blob
+    {
+        public const byte Text = 1, Image = 2, File = 3;   // 종류: 클립보드 글자(UTF-8), 클립보드 그림(PNG), 파일
+        public const int First = 1, Last = 2, Cancel = 4;   // 플래그
+        public const int Chunk = 448, MaxText = 4 << 20, MaxImage = 32 << 20;
+    }
+
+    // 입력을 상대 기기로 보내는 동안에는 이 PC 에 입력이 없는 것으로 보여 화면이 꺼지고 절전에 들어간다.
+    // 보낸 입력도 사용자의 활동으로 알려서 그러지 않게 한다 (20초에 한 번).
+    static class Awake
+    {
+        [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+        public static Config Cfg;
+        static int last = Environment.TickCount - 60000;
+
+        public static void Note()
+        {
+            Config c = Cfg;
+            if (c == null || !c.KeepAwake) return;
+            int now = Environment.TickCount;
+            if (now - last < 20000) return;
+            last = now;
+            SetThreadExecutionState(1 | 2); // ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        }
     }
 
     // 노트북 역할에서 쓰는 전환 단축키
@@ -142,6 +175,13 @@ namespace KeyHop
         public int EdgeMonitor;            // Screen.AllScreens 의 순번
         public int EdgeSide = 1;           // 노트북이 그 모니터의 어느 쪽에 있는지: 0 왼쪽, 1 오른쪽, 2 위, 3 아래
         public bool PmKeyboard = true;     // 마우스가 노트북에 가 있는 동안 이 PC 의 키보드도 노트북으로      // 전환되어 있는 동안 화면 구석에 상태 표시
+        // 추가 기능
+        public bool Clipboard = true;      // 입력이 넘어갈 때 클립보드도 넘긴다
+        public bool LockTogether = true;   // 화면을 잠그면 상대 기기도 잠근다
+        public bool KeepAwake = true;      // 입력을 보내는 동안 잠들지 않는다
+        public bool ReceiveFiles = true;   // 상대 기기가 보낸 파일을 다운로드 폴더에 받는다
+        public List<string> ShortcutsOff = new List<string>();        // 데스크탑 역할: 끈 맥 단축키 변환 (MacShortcut.Id)
+        public string[] LaptopModifiers = { "ctrl", "alt", "win" };   // 노트북 역할: 데스크탑 키보드의 Ctrl, Alt, Win 이 될 키
         public Hotkey[] LaptopHotkeys =
         {
             new Hotkey(1, 0xA3, 0),   // 키보드 -> 데스크탑: 오른쪽 Ctrl 두 번
@@ -196,6 +236,24 @@ namespace KeyHop
             if (o.ContainsKey("edge_monitor")) c.EdgeMonitor = Math.Max(0, Convert.ToInt32(o["edge_monitor"]));
             if (o.ContainsKey("edge_side")) c.EdgeSide = Math.Min(3, Math.Max(0, Convert.ToInt32(o["edge_side"])));
             if (o.ContainsKey("pm_keyboard")) c.PmKeyboard = Convert.ToBoolean(o["pm_keyboard"]);
+            if (o.ContainsKey("clipboard")) c.Clipboard = Convert.ToBoolean(o["clipboard"]);
+            if (o.ContainsKey("lock_together")) c.LockTogether = Convert.ToBoolean(o["lock_together"]);
+            if (o.ContainsKey("keep_awake")) c.KeepAwake = Convert.ToBoolean(o["keep_awake"]);
+            if (o.ContainsKey("receive_files")) c.ReceiveFiles = Convert.ToBoolean(o["receive_files"]);
+            if (o.ContainsKey("shortcuts_off"))
+            {
+                IList off = o["shortcuts_off"] as IList;
+                if (off != null) foreach (object id in off) c.ShortcutsOff.Add(Convert.ToString(id));
+            }
+            if (o.ContainsKey("laptop_modifiers"))
+            {
+                IList mods = o["laptop_modifiers"] as IList;
+                for (int i = 0; mods != null && mods.Count == 3 && i < 3; i++)
+                {
+                    string v = Convert.ToString(mods[i]);
+                    if (v == "ctrl" || v == "alt" || v == "win") c.LaptopModifiers[i] = v;
+                }
+            }
             if (o.ContainsKey("peer_hosts"))
             {
                 IList hosts = o["peer_hosts"] as IList;
@@ -242,6 +300,14 @@ namespace KeyHop
             sb.Append("  \"edge_monitor\": " + EdgeMonitor + ",\r\n");
             sb.Append("  \"edge_side\": " + EdgeSide + ",\r\n");
             sb.Append("  \"pm_keyboard\": " + (PmKeyboard ? "true" : "false") + ",\r\n");
+            sb.Append("  \"clipboard\": " + (Clipboard ? "true" : "false") + ",\r\n");
+            sb.Append("  \"lock_together\": " + (LockTogether ? "true" : "false") + ",\r\n");
+            sb.Append("  \"keep_awake\": " + (KeepAwake ? "true" : "false") + ",\r\n");
+            sb.Append("  \"receive_files\": " + (ReceiveFiles ? "true" : "false") + ",\r\n");
+            sb.Append("  \"shortcuts_off\": [");
+            for (int n = 0; n < ShortcutsOff.Count; n++) sb.Append((n > 0 ? ", " : "") + "\"" + ShortcutsOff[n] + "\"");
+            sb.Append("],\r\n");
+            sb.Append("  \"laptop_modifiers\": [\"" + string.Join("\", \"", LaptopModifiers) + "\"],\r\n");
             sb.Append("  \"laptop_hotkeys\": [");
             for (int n = 0; n < LaptopHotkeys.Length; n++)
                 sb.Append((n > 0 ? ", " : "") + "[" + LaptopHotkeys[n].Kind + ", " + LaptopHotkeys[n].Vk + ", " + LaptopHotkeys[n].Mods + "]");
@@ -368,7 +434,10 @@ namespace KeyHop
                 114, 0x52 | Ext, 117, 0x53 | Ext,
                 // 숫자 패드
                 82, 0x52, 83, 0x4F, 84, 0x50, 85, 0x51, 86, 0x4B, 87, 0x4C, 88, 0x4D, 89, 0x47, 91, 0x48,
-                92, 0x49, 65, 0x53, 67, 0x37, 69, 0x4E, 78, 0x4A, 75, 0x35 | Ext, 76, 0x1C | Ext, 71, 0x45
+                92, 0x49, 65, 0x53, 67, 0x37, 69, 0x4E, 78, 0x4A, 75, 0x35 | Ext, 76, 0x1C | Ext, 71, 0x45,
+                // 음량·재생 키 (맥북이 0x300 + 종류로 보낸다): 음량 올림·내림, 음소거, 재생/일시정지, 다음, 이전, 빨리 감기, 되감기
+                0x300, Vk | 0xAF, 0x301, Vk | 0xAE, 0x307, Vk | 0xAD, 0x310, Vk | 0xB3,
+                0x311, Vk | 0xB0, 0x312, Vk | 0xB1, 0x313, Vk | 0xB0, 0x314, Vk | 0xB1
             };
             for (int i = 0; i < t.Length; i += 2) Keys[t[i]] = t[i + 1];
         }
@@ -391,6 +460,61 @@ namespace KeyHop
             if (Mods.TryGetValue(macCode, out v)) return v;
             if (Keys.TryGetValue(macCode, out v)) return v;
             return 0;
+        }
+    }
+
+    // 맥의 단축키를 Windows 에서 같은 일을 하는 키로 바꾼다 (맥북 키보드 -> PC).
+    // 수정 키 설정(modifiers)과 관계없이 맥북에서 실제로 누른 키를 기준으로 한다.
+    sealed class MacShortcut
+    {
+        public readonly string Id, Title;   // 같은 Id 는 트레이 메뉴에서 한 항목으로 켜고 끈다
+        public readonly int Mods;           // 꼭 눌려 있어야 하는 맥 수정 키
+        public readonly int Optional;       // 함께 눌려 있어도 되는 수정 키 (그대로 둔다. 예: 선택을 위한 Shift)
+        public readonly int Key;            // 맥 키코드
+        public readonly int Kind;           // 0 키 조합을 대신 누른다, 1 수정 키를 바꿔 누른 채로 둔다, 2 화면 잠금
+        public readonly bool Repeat;        // 누르고 있으면 반복한다
+        public readonly int[] Out;          // 대신 누를 키 (스캔코드 | Ext)
+
+        public MacShortcut(string id, string title, int mods, int optional, int key, int kind, bool repeat, params int[] output)
+        {
+            Id = id; Title = title; Mods = mods; Optional = optional; Key = key; Kind = kind; Repeat = repeat; Out = output;
+        }
+    }
+
+    static class MacShortcuts
+    {
+        public const int Cmd = 1, Shift = 2, Opt = 4, Ctrl = 8;
+        const int E = KeyMap.Ext, LCtrl = 0x1D, LAlt = 0x38, LShift = 0x2A, LWin = 0x5B | E;
+
+        public static readonly MacShortcut[] All =
+        {
+            new MacShortcut("shot_full", "⌘⇧3 → PrtSc (전체 화면 캡처)", Cmd | Shift, 0, 20, 0, false, 0x37 | E),
+            new MacShortcut("shot_area", "⌘⇧4 → Win+Shift+S (영역 캡처)", Cmd | Shift, 0, 21, 0, false, LWin, LShift, 0x1F),
+            new MacShortcut("app_switch", "⌘Tab → Alt+Tab (창 전환)", Cmd, Shift, 48, 1, false, LAlt),
+            new MacShortcut("search", "⌘Space → Win (시작 메뉴·검색)", Cmd, 0, 49, 0, false, LWin),
+            new MacShortcut("close", "⌘Q → Alt+F4 (프로그램 닫기)", Cmd, 0, 12, 0, false, LAlt, 0x3E),
+            new MacShortcut("line", "⌘←/→ → Home/End (줄 처음·끝)", Cmd, Shift, 123, 0, false, 0x47 | E),
+            new MacShortcut("line", "⌘←/→ → Home/End (줄 처음·끝)", Cmd, Shift, 124, 0, false, 0x4F | E),
+            new MacShortcut("doc", "⌘↑/↓ → Ctrl+Home/End (문서 처음·끝)", Cmd, Shift, 126, 0, false, LCtrl, 0x47 | E),
+            new MacShortcut("doc", "⌘↑/↓ → Ctrl+Home/End (문서 처음·끝)", Cmd, Shift, 125, 0, false, LCtrl, 0x4F | E),
+            new MacShortcut("word", "⌥←/→ → Ctrl+←/→ (단어 단위 이동)", Opt, Shift, 123, 0, true, LCtrl, 0x4B | E),
+            new MacShortcut("word", "⌥←/→ → Ctrl+←/→ (단어 단위 이동)", Opt, Shift, 124, 0, true, LCtrl, 0x4D | E),
+            new MacShortcut("word_delete", "⌥Delete → Ctrl+Backspace (단어 지우기)", Opt, 0, 51, 0, true, LCtrl, 0x0E),
+            new MacShortcut("lock", "⌃⌘Q → 화면 잠금", Ctrl | Cmd, 0, 12, 2, false)
+        };
+
+        // 끈 항목. 설정이 바뀌면 통째로 바꿔 끼운다 (수신 스레드가 읽는다)
+        static volatile HashSet<string> off = new HashSet<string>();
+
+        public static void SetOff(IEnumerable<string> ids) { off = new HashSet<string>(ids); }
+
+        // 지금 눌려 있는 맥 수정 키(mask)와 키에 해당하는 변환
+        public static MacShortcut Find(int mask, int key)
+        {
+            HashSet<string> disabled = off;
+            foreach (MacShortcut sc in All)
+                if (sc.Key == key && (mask & ~sc.Optional) == sc.Mods && !disabled.Contains(sc.Id)) return sc;
+            return null;
         }
     }
 
@@ -457,22 +581,167 @@ namespace KeyHop
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        // ---- 맥 단축키 변환 (MacShortcuts)
+        static readonly HashSet<int> MacMods = new HashSet<int>();    // 눌려 있는 맥 수정 키 (맥 키코드)
+        static readonly HashSet<int> ChordKeys = new HashSet<int>();  // 다른 키 조합으로 바꿔 보낸 키 (떼는 신호는 버린다)
+        static int swapOut;    // 바꿔 누른 채로 둔 수정 키 (⌘Tab 의 Alt). 0 이면 없음
+        static int swapMods;   // 그 키를 누르고 있게 하는 맥 수정 키. 떼면 함께 뗀다
+
+        static int MacModBit(int macCode)
+        {
+            switch (macCode)
+            {
+                case 54: case 55: return MacShortcuts.Cmd;
+                case 56: case 60: return MacShortcuts.Shift;
+                case 58: case 61: return MacShortcuts.Opt;
+                case 59: case 62: return MacShortcuts.Ctrl;
+                default: return 0;
+            }
+        }
+
+        static int MacModMask()
+        {
+            int mask = 0;
+            foreach (int m in MacMods) mask |= MacModBit(m);
+            return mask;
+        }
+
+        static bool IsAltOrWin(int code)
+        {
+            int c = code & ~KeyMap.Ext;
+            return (code & KeyMap.Vk) == 0 && (c == 0x38 || c == 0x5B || c == 0x5C);
+        }
+
+        static bool IsModifierCode(int code)
+        {
+            int c = code & ~KeyMap.Ext;
+            return (code & KeyMap.Vk) == 0 && (c == 0x1D || c == 0x2A || c == 0x36 || IsAltOrWin(code));
+        }
+
+        // Alt 나 Win 을 다른 키 없이 눌렀다 떼면 메뉴나 시작 메뉴가 열린다. 아무 일도 하지 않는 키를 사이에 끼워 막는다.
+        static void Mask()
+        {
+            Send(KeyMap.Vk | 0xE8, true);
+            Send(KeyMap.Vk | 0xE8, false);
+        }
+
+        // 단축키에 쓰인 맥 수정 키가 PC 에 눌러 둔 키를 잠시 뗀다. 뗀 키들을 돌려준다.
+        static List<int> Lift(MacShortcut sc, bool forget)
+        {
+            List<int> lifted = new List<int>();
+            foreach (int m in MacMods)
+            {
+                if ((MacModBit(m) & sc.Mods) == 0) continue;
+                int held = KeyMap.Lookup(m);
+                if (!IsModifierCode(held) || !Down.Contains(held) || lifted.Contains(held)) continue;
+                if (IsAltOrWin(held)) Mask();
+                Send(held, false);
+                lifted.Add(held);
+            }
+            if (forget) foreach (int c in lifted) Down.Remove(c); // 나중에 오는 '뗌'은 누른 적 없는 키로 보고 무시된다
+            return lifted;
+        }
+
+        static void Chord(MacShortcut sc)
+        {
+            List<int> lifted = Lift(sc, false);
+            foreach (int c in sc.Out) Send(c, true);
+            for (int i = sc.Out.Length - 1; i >= 0; i--) Send(sc.Out[i], false);
+            // 맥북에서는 아직 누르고 있으므로 다시 눌러 둔다 (⌘⇧← 로 선택한 뒤 ⌘ 을 누른 채 C 를 누르는 경우)
+            bool mask = false;
+            foreach (int c in lifted) { Send(c, true); mask |= IsAltOrWin(c); }
+            if (mask) Mask();
+        }
+
+        // 맥 단축키면 Windows 의 키로 바꿔 넣는다. true 를 돌려주면 이 키는 여기서 끝난다. (Gate 를 잡고 호출)
+        static bool Translate(int macCode, bool down)
+        {
+            if (IsMacModifier(macCode))
+            {
+                if (down) MacMods.Add(macCode); else MacMods.Remove(macCode);
+                if (swapOut != 0 && (MacModMask() & swapMods) != swapMods)
+                {
+                    Send(swapOut, false);
+                    swapOut = 0;
+                }
+                return false;
+            }
+            if (!down) return ChordKeys.Remove(macCode);
+
+            MacShortcut sc = MacShortcuts.Find(MacModMask(), macCode);
+            if (ChordKeys.Contains(macCode))
+            {
+                if (sc != null && sc.Kind == 0 && sc.Repeat) Chord(sc); // 키 반복
+                return true;
+            }
+            if (sc == null) return false;
+            if (sc.Kind == 1)
+            {
+                // 수정 키만 바꿔 누르고 이 키는 평소대로 넣는다 (⌘Tab: Ctrl 을 떼고 Alt 를 누른 채 Tab)
+                if (swapOut == 0)
+                {
+                    Lift(sc, true);
+                    swapOut = sc.Out[0];
+                    swapMods = sc.Mods;
+                    Send(swapOut, true);
+                }
+                return false;
+            }
+            ChordKeys.Add(macCode);
+            if (sc.Kind == 2)
+            {
+                foreach (int c in Down) Send(c, false);
+                Down.Clear();
+                Native.LockWorkStation();
+            }
+            else Chord(sc);
+            return true;
+        }
+
+        static bool IsMacModifier(int macCode)
+        {
+            return macCode >= 54 && macCode <= 62 && macCode != 57;
+        }
+
         public static void Key(int macCode, bool down)
         {
-            int code = KeyMap.Lookup(macCode);
-            if (code == 0) return;
             lock (Gate)
             {
+                if (Translate(macCode, down)) return;
+                int code = KeyMap.Lookup(macCode);
+                if (code == 0) return;
                 if (down) Down.Add(code);
                 else if (!Down.Remove(code)) return; // 누른 적 없는 키의 떼기는 무시
                 Send(code, down);
             }
         }
 
+        // 노트북 역할: 데스크탑 키보드의 Ctrl·Alt·Win 을 다른 키로 바꿔 넣는다 (스캔코드 -> 스캔코드)
+        static volatile Dictionary<int, int> rawRemap = new Dictionary<int, int>();
+
+        // keys: 데스크탑 키보드의 [Ctrl, Alt, Win] 이 될 키 ("ctrl" | "alt" | "win")
+        public static void ConfigureRaw(string[] keys)
+        {
+            ReleaseKeys(); // 눌린 채로 바뀌면 떼는 신호가 다른 키로 가서 눌린 채 남는다
+            string[] ids = { "ctrl", "alt", "win" };
+            int[] left = { 0x1D, 0x38, 0x5B | KeyMap.Ext }, right = { 0x1D | KeyMap.Ext, 0x38 | KeyMap.Ext, 0x5C | KeyMap.Ext };
+            Dictionary<int, int> map = new Dictionary<int, int>();
+            for (int i = 0; i < 3 && i < keys.Length; i++)
+            {
+                int to = Array.IndexOf(ids, keys[i]);
+                if (to < 0 || to == i) continue;
+                map[left[i]] = left[to];
+                map[right[i]] = right[to];
+            }
+            rawRemap = map;
+        }
+
         // Windows 노트북이 보낸 키: 스캔코드(또는 가상키)를 변환 없이 그대로 넣는다
         public static void RawKey(int code, bool down)
         {
             if ((code & 0xFF) == 0) return;
+            int mapped;
+            if (rawRemap.TryGetValue(code, out mapped)) code = mapped;
             lock (Gate)
             {
                 if (down) Down.Add(code);
@@ -524,6 +793,9 @@ namespace KeyHop
             {
                 foreach (int code in Down) Send(code, false);
                 Down.Clear();
+                MacMods.Clear();
+                ChordKeys.Clear();
+                if (swapOut != 0) { Send(swapOut, false); swapOut = 0; }
             }
         }
 
@@ -658,12 +930,298 @@ namespace KeyHop
         }
     }
 
+    // 클립보드 내용과 파일을 조각내어 주고받는다 (Msg.Blob)
+    sealed class Transfers
+    {
+        sealed class Job { public byte Kind; public byte[] Data; public string Path; }
+
+        sealed class Incoming
+        {
+            public long Total, Got;
+            public MemoryStream Data;   // 클립보드
+            public FileStream Out;      // 파일
+            public string Temp, Name;
+        }
+
+        [DllImport("shell32.dll")]
+        static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path);
+
+        readonly Func<byte, byte[], bool> send;   // 다 보낼 때까지 기다리는 전송
+        readonly BlockingCollection<Job> jobs = new BlockingCollection<Job>();
+        readonly Dictionary<byte, Incoming> incoming = new Dictionary<byte, Incoming>();
+        public Func<bool> AcceptClipboard, AcceptFiles;
+        public event Action<byte, byte[]> ClipboardReceived;   // 종류, 내용 (수신 스레드)
+        public event Action<string> FileReceived;              // 저장한 경로. 실패하면 null (수신 스레드)
+        public event Action<string, bool> FileSent;            // 파일 이름, 성공 여부 (전송 스레드)
+
+        public Transfers(Func<byte, byte[], bool> send)
+        {
+            this.send = send;
+            Thread t = new Thread(SendLoop);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        public void SendBytes(byte kind, byte[] data)
+        {
+            Job j = new Job();
+            j.Kind = kind;
+            j.Data = data;
+            jobs.Add(j);
+        }
+
+        public void SendFile(string path)
+        {
+            Job j = new Job();
+            j.Kind = Blob.File;
+            j.Path = path;
+            jobs.Add(j);
+        }
+
+        // 한 번에 하나씩 보낸다 (섞이면 받는 쪽이 이어 붙일 수 없다)
+        void SendLoop()
+        {
+            foreach (Job j in jobs.GetConsumingEnumerable())
+            {
+                bool ok = false;
+                try { ok = Run(j); }
+                catch (Exception e) { Log.Write("보내기 실패: " + e.Message); }
+                if (j.Path == null) continue;
+                Log.Write((ok ? "파일 보냄: " : "파일 보내기 실패: ") + Path.GetFileName(j.Path));
+                Action<string, bool> h = FileSent;
+                if (h != null) h(Path.GetFileName(j.Path), ok);
+            }
+        }
+
+        bool Chunk(byte kind, int flags, byte[] buf, int n)
+        {
+            byte[] d = new byte[2 + n];
+            d[0] = kind;
+            d[1] = (byte)flags;
+            if (n > 0) Buffer.BlockCopy(buf, 0, d, 2, n);
+            return send(Msg.Blob, d);
+        }
+
+        bool Run(Job j)
+        {
+            byte[] name = new byte[0];
+            Stream src;
+            if (j.Path != null)
+            {
+                name = Encoding.UTF8.GetBytes(Path.GetFileName(j.Path));
+                if (name.Length > 400) return false;
+                src = new FileStream(j.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
+            }
+            else src = new MemoryStream(j.Data);
+
+            using (src)
+            {
+                long total = src.Length;
+                if (total > 0xFFFFFFFFL) return false;
+                byte[] head = new byte[j.Path != null ? 6 + name.Length : 4];
+                head[0] = (byte)(total >> 24);
+                head[1] = (byte)(total >> 16);
+                head[2] = (byte)(total >> 8);
+                head[3] = (byte)total;
+                if (j.Path != null)
+                {
+                    head[4] = (byte)(name.Length >> 8);
+                    head[5] = (byte)name.Length;
+                    Buffer.BlockCopy(name, 0, head, 6, name.Length);
+                }
+                if (!Chunk(j.Kind, total == 0 ? Blob.First | Blob.Last : Blob.First, head, head.Length)) return false;
+
+                byte[] buf = new byte[Blob.Chunk];
+                long left = total;
+                while (left > 0)
+                {
+                    int want = (int)Math.Min((long)Blob.Chunk, left), got = 0;
+                    while (got < want)
+                    {
+                        int r = src.Read(buf, got, want - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                    if (got < want)
+                    {
+                        Chunk(j.Kind, Blob.Cancel, buf, 0); // 읽다가 실패: 받는 쪽이 지금까지 받은 것을 버리게 한다
+                        return false;
+                    }
+                    left -= want;
+                    if (!Chunk(j.Kind, left == 0 ? Blob.Last : 0, buf, want)) return false;
+                }
+                return true;
+            }
+        }
+
+        static string Downloads()
+        {
+            try
+            {
+                IntPtr p;
+                if (SHGetKnownFolderPath(new Guid("374DE290-123F-4565-9164-39C4925E467B"), 0, IntPtr.Zero, out p) == 0)
+                {
+                    string path = Marshal.PtrToStringUni(p);
+                    Marshal.FreeCoTaskMem(p);
+                    if (!string.IsNullOrEmpty(path)) return path;
+                }
+            }
+            catch { }
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        }
+
+        // 상대가 보낸 이름에서 폴더 경로를 떼고, 파일 이름으로 쓸 수 없는 글자를 바꾼다
+        static string SafeName(string raw)
+        {
+            string name = raw ?? "";
+            int cut = Math.Max(name.LastIndexOf('/'), name.LastIndexOf('\\'));
+            if (cut >= 0) name = name.Substring(cut + 1);
+            StringBuilder sb = new StringBuilder();
+            char[] bad = Path.GetInvalidFileNameChars();
+            foreach (char ch in name) sb.Append(ch < 32 || Array.IndexOf(bad, ch) >= 0 ? '_' : ch);
+            name = sb.ToString().Trim().TrimEnd('.', ' ');
+            if (name.Length > 200) name = name.Substring(0, 200);
+            if (name.Length == 0) return "받은 파일";
+            // CON, NUL, COM1 같은 이름은 Windows 에서 파일로 만들 수 없다
+            string stem = name.Split('.')[0].ToUpperInvariant();
+            string[] reserved = { "CON", "PRN", "AUX", "NUL" };
+            bool port = stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && char.IsDigit(stem[3]);
+            if (Array.IndexOf(reserved, stem) >= 0 || port) name = "_" + name;
+            return name;
+        }
+
+        // 같은 이름이 있으면 "이름 (2).확장자" 처럼 번호를 붙인다
+        static string Unique(string dir, string name)
+        {
+            string path = Path.Combine(dir, name);
+            string stem = Path.GetFileNameWithoutExtension(name), ext = Path.GetExtension(name);
+            for (int n = 2; File.Exists(path) || Directory.Exists(path); n++)
+                path = Path.Combine(dir, stem + " (" + n + ")" + ext);
+            return path;
+        }
+
+        void RaiseFile(string path)
+        {
+            Action<string> h = FileReceived;
+            if (h != null) h(path);
+        }
+
+        void Discard(byte kind)
+        {
+            Incoming inc;
+            if (!incoming.TryGetValue(kind, out inc)) return;
+            incoming.Remove(kind);
+            if (inc.Out == null) return;
+            try { inc.Out.Dispose(); } catch { }
+            try { File.Delete(inc.Temp); } catch { }
+            RaiseFile(null);
+        }
+
+        // 연결이 끊겼다: 받다 만 것을 버린다
+        public void Reset()
+        {
+            lock (incoming)
+            {
+                foreach (byte kind in new List<byte>(incoming.Keys)) Discard(kind);
+            }
+        }
+
+        // 받은 조각 하나. m[off] = 종류, m[off + 1] = 플래그, 그 뒤가 데이터 (수신 스레드)
+        public void Handle(byte[] m, int off)
+        {
+            if (m.Length < off + 2) return;
+            byte kind = m[off];
+            int flags = m[off + 1], start = off + 2, n = m.Length - start;
+            lock (incoming)
+            {
+                if ((flags & Blob.Cancel) != 0) { Discard(kind); return; }
+
+                Incoming inc;
+                if ((flags & Blob.First) != 0)
+                {
+                    Discard(kind);
+                    if (n < 4) return;
+                    inc = new Incoming();
+                    inc.Total = ((long)m[start] << 24) | ((long)m[start + 1] << 16) | ((long)m[start + 2] << 8) | (long)m[start + 3];
+                    if (kind == Blob.Text || kind == Blob.Image)
+                    {
+                        if (AcceptClipboard == null || !AcceptClipboard()) return;
+                        if (inc.Total > (kind == Blob.Text ? Blob.MaxText : Blob.MaxImage)) return;
+                        inc.Data = new MemoryStream();
+                    }
+                    else if (kind == Blob.File)
+                    {
+                        if (AcceptFiles == null || !AcceptFiles() || n < 6) return;
+                        int len = (m[start + 4] << 8) | m[start + 5];
+                        if (n < 6 + len) return;
+                        inc.Name = SafeName(Encoding.UTF8.GetString(m, start + 6, len));
+                        try
+                        {
+                            string dir = Downloads();
+                            Directory.CreateDirectory(dir);
+                            inc.Temp = Path.Combine(dir, ".keyhop-" + Guid.NewGuid().ToString("N") + ".part");
+                            inc.Out = new FileStream(inc.Temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024);
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Write("받을 파일을 만들 수 없음: " + e.Message);
+                            RaiseFile(null);
+                            return;
+                        }
+                    }
+                    else return;
+                    incoming[kind] = inc;
+                }
+                else
+                {
+                    if (!incoming.TryGetValue(kind, out inc)) return;
+                    if (inc.Got + n > inc.Total) { Discard(kind); return; }
+                    try
+                    {
+                        if (inc.Out != null) inc.Out.Write(m, start, n);
+                        else inc.Data.Write(m, start, n);
+                    }
+                    catch { Discard(kind); return; }
+                    inc.Got += n;
+                }
+
+                if ((flags & Blob.Last) == 0) return;
+                if (inc.Got != inc.Total) { Discard(kind); return; }
+                incoming.Remove(kind);
+                if (inc.Out == null)
+                {
+                    Action<byte, byte[]> h = ClipboardReceived;
+                    if (h != null) h(kind, inc.Data.ToArray());
+                    return;
+                }
+                string dest = null;
+                try
+                {
+                    inc.Out.Dispose();
+                    dest = Unique(Path.GetDirectoryName(inc.Temp), inc.Name);
+                    File.Move(inc.Temp, dest);
+                    Log.Write("파일 받음: " + Path.GetFileName(dest));
+                }
+                catch (Exception e)
+                {
+                    Log.Write("받은 파일을 저장할 수 없음: " + e.Message);
+                    try { File.Delete(inc.Temp); } catch { }
+                    dest = null;
+                }
+                RaiseFile(dest);
+            }
+        }
+    }
+
     sealed class Server
     {
         readonly Config cfg;
         public event Action StateChanged;
         public event Action<int> PcMouseRequested; // 0 끄기, 1 켜기, 2 전환
         public event Action<int> EdgeLeft;         // 노트북 화면 끝을 넘어 돌아옴 (가장자리에서의 위치 0~65535)
+        public event Action InputReturned;         // 노트북이 키보드나 트랙패드를 이 PC 에서 거둬 감
+        public event Action<byte[]> BlobReceived;  // 클립보드·파일 조각 ([0] = 메시지 종류)
+        public event Action LockRequested;         // 노트북이 잠겼다
         // 인증된 연결들. 가장 최근에 입력을 보낸 연결이 맨 뒤에 있고, 그것이 '현재' 연결이다.
         // (맥북과 Windows 노트북이 동시에 붙어 있을 수 있다)
         readonly List<Session> sessions = new List<Session>();
@@ -818,6 +1376,11 @@ namespace KeyHop
                                 sess.MacState = m[1];
                                 if ((old & 1) != 0 && (m[1] & 1) == 0) Injector.ReleaseKeys();
                                 if ((old & 2) != 0 && (m[1] & 2) == 0) Injector.ReleaseButtons();
+                                if ((old & ~m[1]) != 0)
+                                {
+                                    Action back = InputReturned;
+                                    if (back != null) back();
+                                }
                                 Notify();
                             }
                             break;
@@ -842,6 +1405,18 @@ namespace KeyHop
                             {
                                 Action<int> h = EdgeLeft;
                                 if (h != null) h((m[1] << 8) | m[2]);
+                            }
+                            break;
+                        case Msg.Blob:
+                            {
+                                Action<byte[]> h = BlobReceived;
+                                if (h != null) h(m);
+                            }
+                            break;
+                        case Msg.Lock:
+                            {
+                                Action h = LockRequested;
+                                if (h != null) h();
                             }
                             break;
                     }
@@ -938,6 +1513,7 @@ namespace KeyHop
 
         void Enqueue(byte type, int a, int b)
         {
+            Awake.Note();
             lock (queue)
             {
                 if (type == Msg.MouseMove) { pendDx += a; pendDy += b; }
@@ -1194,10 +1770,12 @@ namespace KeyHop
                     if (down) sent.Add(vk); else sent.Remove(vk);
 
                     int raw;
-                    // 한/영·한자 키와 스캔코드가 없는 키는 가상키로, 나머지는 스캔코드로 보낸다
-                    if (vk == 0x15 || vk == 0x19 || (k.scanCode & 0xFF) == 0) raw = KeyMap.Vk | (int)(vk & 0xFF);
+                    // 한/영·한자·PrtSc 키와 스캔코드가 없는 키는 가상키로, 나머지는 스캔코드로 보낸다
+                    // (PrtSc 는 Alt 와 함께 누르면 스캔코드가 달라져서 가상키로 통일한다)
+                    if (vk == 0x15 || vk == 0x19 || vk == 0x2C || (k.scanCode & 0xFF) == 0) raw = KeyMap.Vk | (int)(vk & 0xFF);
                     else raw = (int)(k.scanCode & 0xFF) | (ext ? KeyMap.Ext : 0);
                     send(Msg.RawKey, new byte[] { (byte)(raw >> 8), (byte)raw, (byte)(down ? 1 : 0) });
+                    if (down) Awake.Note();
                     return (IntPtr)1;
                 }
             }
@@ -1572,6 +2150,13 @@ namespace KeyHop
             return true;
         }
 
+        // 줄을 세우지 않고 다 나갈 때까지 기다려 보낸다 (파일처럼 큰 것을 보낼 때: 줄에 쌓아 두면 메모리가 넘친다)
+        public bool SendNow(byte type, byte[] data)
+        {
+            Session s = current;
+            return s != null && s.Send(type, data);
+        }
+
         // 연결 정보가 바뀌었을 때 지금 연결을 끊고 다시 붙는다
         public void Reconnect()
         {
@@ -1700,6 +2285,13 @@ namespace KeyHop
         public volatile bool PcMouse;
         public int Recording = -1; // 설정 창에서 단축키 입력을 기다리는 기능 번호
         public event Action Changed;
+        public event Action Leaving;   // 입력이 데스크탑으로 넘어간다 (클립보드를 넘겨줄 때)
+
+        void RaiseLeaving()
+        {
+            Action h = Leaving;
+            if (h != null) h();
+        }
 
         readonly HashSet<uint> modsDown = new HashSet<uint>();
         readonly HashSet<uint> remoteDown = new HashSet<uint>(); // 데스크탑으로 '누름'을 보낸 키
@@ -1746,6 +2338,7 @@ namespace KeyHop
             if (on && !client.Connected) { System.Media.SystemSounds.Beep.Play(); return; }
             KbRemote = on;
             Log.Write(on ? "키보드 -> 데스크탑" : "키보드 -> 노트북");
+            if (on) RaiseLeaving();
             if (!on)
             {
                 remoteDown.Clear();
@@ -1765,6 +2358,7 @@ namespace KeyHop
                 if (!capture.Start()) { System.Media.SystemSounds.Beep.Play(); return; }
             }
             else capture.Stop();
+            if (on) RaiseLeaving();
             SendState();
             Raise();
         }
@@ -1793,7 +2387,7 @@ namespace KeyHop
             if (on == PcMouse) return;
             if (on && capture.Active) SetPointer(false);
             PcMouse = on;
-            if (!on) { Injector.ReleaseButtons(); Injector.ReleaseKeys(); edgeSide = -1; }
+            if (!on) { Injector.ReleaseButtons(); Injector.ReleaseKeys(); edgeSide = -1; RaiseLeaving(); }
             // 키보드가 마우스를 따라간다: 마우스가 이 노트북에 오면 키보드도 여기, 데스크탑으로 가면 키보드도 데스크탑
             if (cfg.KbFollow && client.Connected) SetKeyboard(!on);
             Log.Write(on ? "데스크탑 마우스 -> 노트북 시작" : "데스크탑 마우스 -> 노트북 종료");
@@ -1898,6 +2492,7 @@ namespace KeyHop
             if (vk == 0x15 || vk == 0x19 || (scan & 0xFF) == 0) code = KeyMap.Vk | (int)(vk & 0xFF);
             else code = (int)(scan & 0xFF) | (ext ? KeyMap.Ext : 0);
             client.Post(Msg.RawKey, new byte[] { (byte)(code >> 8), (byte)code, (byte)(down ? 1 : 0) });
+            if (down) Awake.Note();
         }
 
         void ResetTaps() { tapVk = 0; lastTapVk = 0; }
@@ -2350,6 +2945,12 @@ namespace KeyHop
         KeyCapture keyCap;
         readonly MenuItem updateItem = new MenuItem("");
         bool updateBusy, updateNotified;
+        // 클립보드·파일·잠금
+        Transfers transfers;
+        uint clipSeq;                   // 마지막으로 주고받았을 때의 클립보드 순번
+        int lastRemoteLock = Environment.TickCount - 60000;
+        string lastReceived;            // 마지막으로 받은 파일
+        int fileBalloonAt = Environment.TickCount - 60000;
 
         public TrayApp(Config cfg, string dir)
         {
@@ -2402,6 +3003,69 @@ namespace KeyHop
                 Refresh();
             };
             items.Add(badgeItem);
+
+            MenuItem extras = new MenuItem("추가 기능");
+            extras.MenuItems.Add(Toggle("클립보드 공유", delegate { return cfg.Clipboard; }, delegate(bool v) { cfg.Clipboard = v; }));
+            extras.MenuItems.Add(Toggle("화면을 잠그면 상대 기기도 함께 잠그기", delegate { return cfg.LockTogether; }, delegate(bool v) { cfg.LockTogether = v; }));
+            extras.MenuItems.Add(Toggle("입력을 보내는 동안 잠들지 않기", delegate { return cfg.KeepAwake; }, delegate(bool v) { cfg.KeepAwake = v; }));
+            extras.MenuItems.Add(Toggle("상대 기기가 보낸 파일 받기", delegate { return cfg.ReceiveFiles; }, delegate(bool v) { cfg.ReceiveFiles = v; }));
+            items.Add(extras);
+            if (cfg.IsLaptop)
+            {
+                // 데스크탑 키보드의 Ctrl·Alt·Win 을 이 노트북에서 어떤 키로 받을지
+                MenuItem modMenu = new MenuItem("데스크탑 키보드의 수정 키");
+                string[] modNames = { "Ctrl", "Alt", "Win" }, modIds = { "ctrl", "alt", "win" };
+                for (int i = 0; i < 3; i++)
+                {
+                    int src = i;
+                    MenuItem row = new MenuItem(modNames[i] + " →");
+                    for (int k = 0; k < 3; k++)
+                    {
+                        int dst = k;
+                        MenuItem choice = new MenuItem(modNames[k]);
+                        choice.RadioCheck = true;
+                        choice.Checked = cfg.LaptopModifiers[src] == modIds[dst];
+                        choice.Click += delegate
+                        {
+                            cfg.LaptopModifiers[src] = modIds[dst];
+                            foreach (MenuItem other in row.MenuItems) other.Checked = other == choice;
+                            Injector.ConfigureRaw(cfg.LaptopModifiers);
+                            SaveConfig();
+                        };
+                        row.MenuItems.Add(choice);
+                    }
+                    modMenu.MenuItems.Add(row);
+                }
+                items.Add(modMenu);
+            }
+            else
+            {
+                // 맥북 키보드로 누른 맥 단축키를 Windows 의 키로 바꾸는 항목들
+                MenuItem scMenu = new MenuItem("맥 단축키 변환");
+                List<string> seen = new List<string>();
+                foreach (MacShortcut sc in MacShortcuts.All)
+                {
+                    if (seen.Contains(sc.Id)) continue;
+                    seen.Add(sc.Id);
+                    string id = sc.Id;
+                    scMenu.MenuItems.Add(Toggle(sc.Title,
+                        delegate { return !cfg.ShortcutsOff.Contains(id); },
+                        delegate(bool v)
+                        {
+                            cfg.ShortcutsOff.Remove(id);
+                            if (!v) cfg.ShortcutsOff.Add(id);
+                            MacShortcuts.SetOff(cfg.ShortcutsOff);
+                        }));
+                }
+                items.Add(scMenu);
+            }
+            MenuItem sendFile = new MenuItem(cfg.IsLaptop ? "데스크탑으로 파일 보내기..." : "노트북으로 파일 보내기...");
+            sendFile.Click += delegate { ChooseFiles(); };
+            items.Add(sendFile);
+            MenuItem downloads = new MenuItem("받은 파일 보기");
+            downloads.Click += delegate { RevealReceived(); };
+            items.Add(downloads);
+            items.Add(new MenuItem("-"));
             updateItem.Click += delegate { UpdateClicked(); };
             items.Add(updateItem);
             ShowUpdateState();
@@ -2432,13 +3096,18 @@ namespace KeyHop
                 client = new Client(cfg);
                 laptop = new LaptopInput(cfg, client);
                 laptop.Changed += delegate { Refresh(); };
+                transfers = new Transfers(client.SendNow);
+                laptop.Leaving += QueueClipboard;
                 client.StateChanged += delegate
                 {
+                    if (!client.Connected) transfers.Reset();
                     try { ui.BeginInvoke((MethodInvoker)delegate { if (!client.Connected) laptop.OnDisconnected(); Refresh(); }); } catch { }
                 };
                 client.Received += delegate(byte type, byte[] d)
                 {
-                    if (type == Msg.PcMouseState)
+                    if (type == Msg.Blob) transfers.Handle(d, 0);
+                    else if (type == Msg.Lock) RemoteLock();
+                    else if (type == Msg.PcMouseState)
                     {
                         bool on = d.Length > 0 && d[0] != 0;
                         try { ui.BeginInvoke((MethodInvoker)delegate { laptop.SetPcMouse(on); }); } catch { }
@@ -2446,6 +3115,7 @@ namespace KeyHop
                     else laptop.InjectMouse(type, d);
                 };
                 laptop.Install();
+                SetupTransfers();
                 Refresh();
                 client.Start();
                 if (!cfg.Paired) ShowSettings();
@@ -2466,6 +3136,11 @@ namespace KeyHop
                 {
                     try { ui.BeginInvoke((MethodInvoker)delegate { ReturnByEdge(frac); }); } catch { }
                 };
+                transfers = new Transfers(server.Send);
+                server.BlobReceived += delegate(byte[] m) { transfers.Handle(m, 1); };
+                server.InputReturned += QueueClipboard;   // 노트북이 입력을 거둬 갔다: 이 PC 에서 복사한 것을 넘겨준다
+                server.LockRequested += RemoteLock;
+                SetupTransfers();
                 keyCap = new KeyCapture(cfg, server.Send, delegate
                 {
                     try { ui.BeginInvoke((MethodInvoker)delegate { SetPcMouse(0); }); } catch { }
@@ -2492,6 +3167,182 @@ namespace KeyHop
         {
             Cleanup();
             Application.Exit();
+        }
+
+        // ---- 추가 기능
+        void SaveConfig()
+        {
+            try { Config.Save(); } catch (Exception e) { Log.Write("설정 저장 실패: " + e.Message); }
+        }
+
+        // 켜고 끄는 메뉴 항목
+        MenuItem Toggle(string text, Func<bool> get, Action<bool> set)
+        {
+            MenuItem item = new MenuItem(text);
+            item.Checked = get();
+            item.Click += delegate
+            {
+                set(!get());
+                item.Checked = get();
+                SaveConfig();
+            };
+            return item;
+        }
+
+        bool PeerConnected { get { return server != null ? server.Connected : client.Connected; } }
+
+        void SetupTransfers()
+        {
+            clipSeq = Native.GetClipboardSequenceNumber();
+            transfers.AcceptClipboard = delegate { return Config.Clipboard; };
+            transfers.AcceptFiles = delegate { return Config.ReceiveFiles; };
+            transfers.ClipboardReceived += delegate(byte kind, byte[] data)
+            {
+                try { ui.BeginInvoke((MethodInvoker)delegate { ApplyClipboard(kind, data); }); } catch { }
+            };
+            transfers.FileReceived += delegate(string path)
+            {
+                try { ui.BeginInvoke((MethodInvoker)delegate { FileArrived(path); }); } catch { }
+            };
+            transfers.FileSent += delegate(string name, bool ok)
+            {
+                try
+                {
+                    ui.BeginInvoke((MethodInvoker)delegate
+                    {
+                        tray.ShowBalloonTip(4000, "KeyHop", (ok ? "파일을 보냈습니다: " : "파일을 보내지 못했습니다: ") + name,
+                            ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                    });
+                }
+                catch { }
+            };
+            tray.BalloonTipClicked += delegate
+            {
+                if (Environment.TickCount - fileBalloonAt < 15000) RevealReceived();
+            };
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+        }
+
+        // 입력이 상대 기기로 넘어갈 때 부른다. 키보드·마우스 훅 안에서는 클립보드를 열 수 없어서 한 박자 뒤에 읽는다.
+        void QueueClipboard()
+        {
+            try { ui.BeginInvoke((MethodInvoker)SendClipboard); } catch { }
+        }
+
+        // 마지막으로 주고받은 뒤에 클립보드가 바뀌었으면 상대 기기로 보낸다 (UI 스레드)
+        void SendClipboard()
+        {
+            if (!Config.Clipboard || !PeerConnected) return;
+            uint seq = Native.GetClipboardSequenceNumber();
+            if (seq == clipSeq) return;
+            clipSeq = seq;
+            try
+            {
+                IDataObject data = Clipboard.GetDataObject();
+                if (data == null) return;
+                // 암호 관리 프로그램 등이 '기록하지 말라'고 표시해 둔 내용은 보내지 않는다
+                if (data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing")) return;
+                if (data.GetDataPresent(DataFormats.UnicodeText))
+                {
+                    string text = data.GetData(DataFormats.UnicodeText) as string;
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        byte[] bytes = Encoding.UTF8.GetBytes(text.Replace("\r\n", "\n"));
+                        if (bytes.Length <= Blob.MaxText) transfers.SendBytes(Blob.Text, bytes);
+                        return;
+                    }
+                }
+                if (data.GetDataPresent(DataFormats.Bitmap))
+                {
+                    using (Image img = data.GetData(DataFormats.Bitmap) as Image)
+                    {
+                        if (img == null) return;
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            img.Save(ms, ImageFormat.Png);
+                            if (ms.Length <= Blob.MaxImage) transfers.SendBytes(Blob.Image, ms.ToArray());
+                        }
+                    }
+                }
+            }
+            catch (Exception e) { Log.Write("클립보드를 읽을 수 없음: " + e.Message); }
+        }
+
+        // 상대 기기가 보낸 클립보드 내용을 넣는다 (UI 스레드)
+        void ApplyClipboard(byte kind, byte[] data)
+        {
+            try
+            {
+                if (kind == Blob.Text)
+                {
+                    string text = Encoding.UTF8.GetString(data).Replace("\r\n", "\n").Replace("\n", "\r\n");
+                    if (text.Length == 0) return;
+                    Clipboard.SetText(text, TextDataFormat.UnicodeText);
+                }
+                else
+                {
+                    using (MemoryStream ms = new MemoryStream(data))
+                    using (Image img = Image.FromStream(ms))
+                        Clipboard.SetImage(img);
+                }
+            }
+            catch (Exception e) { Log.Write("클립보드에 넣을 수 없음: " + e.Message); }
+            clipSeq = Native.GetClipboardSequenceNumber();
+        }
+
+        void ChooseFiles()
+        {
+            if (!PeerConnected) { System.Media.SystemSounds.Beep.Play(); return; }
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = Config.IsLaptop ? "데스크탑으로 보낼 파일" : "노트북으로 보낼 파일";
+                dlg.Multiselect = true;
+                if (dlg.ShowDialog() != DialogResult.OK) return;
+                foreach (string path in dlg.FileNames) transfers.SendFile(path);
+            }
+        }
+
+        void FileArrived(string path)
+        {
+            if (path == null)
+            {
+                tray.ShowBalloonTip(4000, "KeyHop", "파일을 받지 못했습니다.", ToolTipIcon.Warning);
+                return;
+            }
+            lastReceived = path;
+            fileBalloonAt = Environment.TickCount;
+            tray.ShowBalloonTip(6000, "KeyHop", "파일을 받았습니다: " + Path.GetFileName(path) + "\n눌러서 폴더에서 보기", ToolTipIcon.Info);
+        }
+
+        void RevealReceived()
+        {
+            try
+            {
+                if (lastReceived != null && File.Exists(lastReceived)) Process.Start("explorer.exe", "/select,\"" + lastReceived + "\"");
+                else System.Media.SystemSounds.Beep.Play();
+            }
+            catch { }
+        }
+
+        // 상대 기기가 잠겼다 (수신 스레드)
+        void RemoteLock()
+        {
+            if (!Config.LockTogether) return;
+            Log.Write("상대 기기가 잠김 -> 이 PC 도 잠금");
+            lastRemoteLock = Environment.TickCount;
+            Injector.ReleaseKeys();
+            Injector.ReleaseButtons();
+            Native.LockWorkStation();
+        }
+
+        // 이 PC 가 잠기면 상대 기기도 잠근다
+        void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason != SessionSwitchReason.SessionLock || !Config.LockTogether) return;
+            if (Environment.TickCount - lastRemoteLock < 5000) return; // 상대가 잠겨서 따라 잠근 직후라면 다시 알리지 않는다
+            Log.Write("이 PC 가 잠김 -> 상대 기기도 잠금");
+            if (server != null) server.Send(Msg.Lock, new byte[0]);
+            else client.Post(Msg.Lock, new byte[0]);
         }
 
         // ---- 업데이트
@@ -2581,6 +3432,7 @@ namespace KeyHop
         {
             if (pcMouse != null) StopPcMouse();
             if (laptop != null) laptop.Uninstall();
+            try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
             tray.Visible = false;
         }
 
@@ -2632,6 +3484,7 @@ namespace KeyHop
         {
             // 마우스를 보내던 상대가 끊기거나 바뀌면 마우스를 이 PC 로 되돌린다
             if (pcMouse.Active && server.Current != pmTarget) StopPcMouse();
+            if (!server.Connected) transfers.Reset();
             Refresh();
         }
 
@@ -2643,7 +3496,11 @@ namespace KeyHop
             {
                 pmTarget = server.Current;
                 if (!pcMouse.Start()) System.Media.SystemSounds.Beep.Play();
-                else if (Config.PmKeyboard) keyCap.Start();
+                else
+                {
+                    if (Config.PmKeyboard) keyCap.Start();
+                    QueueClipboard();   // 마우스가 노트북으로 간다: 이 PC 에서 복사한 것을 넘겨준다
+                }
             }
             else StopPcMouse();
             Refresh();
@@ -2869,6 +3726,9 @@ namespace KeyHop
                     return;
                 }
                 KeyMap.Configure(cfg.Modifiers);
+                MacShortcuts.SetOff(cfg.ShortcutsOff);
+                if (cfg.IsLaptop) Injector.ConfigureRaw(cfg.LaptopModifiers);
+                Awake.Cfg = cfg;
                 Application.EnableVisualStyles();
                 Application.Run(new TrayApp(cfg, dir));
             }
