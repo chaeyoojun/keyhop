@@ -345,6 +345,7 @@ namespace KeyHop
                     foreach (KeyValuePair<string, object> kv in m)
                         c.Modifiers[kv.Key.ToLowerInvariant()] = Convert.ToString(kv.Value).ToLowerInvariant();
             }
+            if (!c.Modifiers.ContainsKey("caps")) c.Modifiers["caps"] = "caps";   // 항목이 없는 설정 파일
             if (o.ContainsKey("caps_migrated")) c.CapsMigrated = Convert.ToBoolean(o["caps_migrated"]);
             if (!c.CapsMigrated)
             {

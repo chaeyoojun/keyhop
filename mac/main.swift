@@ -10,6 +10,31 @@ import CommonCrypto
 import ServiceManagement
 import IOKit.pwr_mgt
 import Carbon.HIToolbox
+import IOKit.hidsystem
+
+/// 키보드가 PC 로 가 있는 동안 맥북의 한/A(Caps Lock) 키를 F18 로 바꿔 둔다.
+/// macOS 는 이 키로 한/영을 바꾸는 일을 앱이 가로채기 전 단계에서 하므로, 키 자체를 다른 키로 바꿔야
+/// 맥북의 한/영과 Caps Lock 이 건드려지지 않는다. 재부팅하면 풀리는 설정이고, 다른 키 바꾸기 설정은 그대로 둔다.
+enum CapsRemap {
+    static let f18KeyCode: UInt16 = 79
+    private static let src = 0x7_0000_0039, dst = 0x7_0000_006D   // Caps Lock -> F18
+    private static let srcKey = "HIDKeyboardModifierMappingSrc", dstKey = "HIDKeyboardModifierMappingDst"
+    private(set) static var active = false
+
+    static func set(_ on: Bool) {
+        let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+        let current = IOHIDEventSystemClientCopyProperty(client, "UserKeyMapping" as CFString) as? [[String: Any]] ?? []
+        var list = current.filter { !(($0[srcKey] as? Int) == src && ($0[dstKey] as? Int) == dst) }
+        // 사용자가 Caps Lock 을 이미 다른 키로 바꿔 두었으면 건드리지 않는다
+        if on && list.contains(where: { ($0[srcKey] as? Int) == src }) { active = false; return }
+        if on { list.append([srcKey: src, dstKey: dst]) }
+        if on || list.count != current.count {
+            let ok = IOHIDEventSystemClientSetProperty(client, "UserKeyMapping" as CFString, list as CFArray)
+            if !ok { logLine("한/A 키 바꾸기 실패"); active = false; return }
+        }
+        active = on
+    }
+}
 
 // MARK: - 진단 로그 (~/Library/Logs/KeyHop.log). 글자 키는 기록하지 않는다.
 
@@ -1682,7 +1707,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var connected = false
     var connectedPC = ""     // 연결된 PC 의 이름
     var pcMenu: NSMenu!
-    var kbRemote = false     // 맥북 키보드 -> PC
+    var kbRemote = false {   // 맥북 키보드 -> PC
+        didSet { if kbRemote != oldValue { CapsRemap.set(kbRemote) } }
+    }
     var ptrRemote = false    // 맥북 트랙패드 -> PC
     var pcMouse = false      // PC 마우스 -> 맥북
     var statusText = ""
@@ -1704,7 +1731,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var accScrollY = 0.0
     var accScrollX = 0.0
 
+    func applicationWillTerminate(_ notification: Notification) {
+        CapsRemap.set(false)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CapsRemap.set(false)   // 지난번에 비정상 종료했으면 남아 있을 수 있다
         // 예전 이름(KBShare)의 앱이 떠 있으면 종료시킨다 (둘이 함께 키를 가로채면 오동작한다)
         for id in ["io.github.chaeyoojun.kbshare", "local.kbshare"] {
             for old in NSRunningApplication.runningApplications(withBundleIdentifier: id) { old.terminate() }
@@ -2213,6 +2245,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let now = ProcessInfo.processInfo.systemUptime
         let flags = event.flags.rawValue
+
+        // F18 로 바꿔 둔 한/A 키: PC 로만 보내고 맥북에는 넣지 않는다
+        if code == CapsRemap.f18KeyCode && CapsRemap.active && type != .flagsChanged {
+            if kbRemote && type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                link.send(Msg.tap, be16(Int(keyCapsLock)))
+            }
+            return true
+        }
 
         if type == .flagsChanged {
             if code == keyCapsLock {
